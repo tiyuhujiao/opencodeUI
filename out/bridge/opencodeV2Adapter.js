@@ -1,19 +1,22 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.normalizeSessionMessages = void 0;
 exports.formatServeErrorBody = formatServeErrorBody;
 exports.createOpencodeV2AdapterState = createOpencodeV2AdapterState;
 exports.requestOpencodeV2Json = requestOpencodeV2Json;
 exports.requestOpencodeV2NoContent = requestOpencodeV2NoContent;
-exports.normalizeSessionMessages = normalizeSessionMessages;
 exports.disposeOpencodeV2Adapter = disposeOpencodeV2Adapter;
+const node_path_1 = require("node:path");
+const opencodeV2Providers_1 = require("./opencodeV2Providers");
+const opencodeV2Utils_1 = require("./opencodeV2Utils");
 const opencodeDirectory_1 = require("./opencodeDirectory");
 const opencodeV2Form_1 = require("../shared/opencodeV2Form");
+const opencodeV2Messages_1 = require("./opencodeV2Messages");
+var opencodeV2Messages_2 = require("./opencodeV2Messages");
+Object.defineProperty(exports, "normalizeSessionMessages", { enumerable: true, get: function () { return opencodeV2Messages_2.normalizeSessionMessages; } });
 const OAUTH_POLL_INTERVAL_MS = 500;
 const OAUTH_ADMISSION_TIMEOUT_MS = 30000;
 const OAUTH_CANCEL_TIMEOUT_MS = 5000;
-const EMPTY_PROVIDER_CACHE_TTL_MS = 1000;
-const PROVIDER_CACHE_TTL_MS = 5000;
-const PROVIDER_SETTLE_RETRY_DELAYS_MS = [150, 300, 600];
 const ANSI_ESCAPE_PATTERN = new RegExp('\\x1b\\[[0-?]*[ -/]*[@-~]', 'g');
 /**
  * V2 encodes failures as `{_tag, message, kind, field}` JSON. Surfacing that
@@ -27,11 +30,11 @@ function formatServeErrorBody(text, status) {
         return fallback;
     }
     try {
-        const record = readRecord(JSON.parse(stripped));
+        const record = (0, opencodeV2Utils_1.readRecord)(JSON.parse(stripped));
         if (record) {
-            const message = readString(record, 'message');
-            const field = readString(record, 'field');
-            const tag = readString(record, '_tag');
+            const message = (0, opencodeV2Utils_1.readString)(record, 'message');
+            const field = (0, opencodeV2Utils_1.readString)(record, 'field');
+            const tag = (0, opencodeV2Utils_1.readString)(record, '_tag');
             if (message) {
                 return field ? `${message}（${field}）` : message;
             }
@@ -54,7 +57,7 @@ function createOpencodeV2AdapterState() {
 }
 async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options, defaultCwd) {
     if (state.disposed)
-        throw oauthAbortError();
+        throw (0, opencodeV2Utils_1.oauthAbortError)();
     const method = (options?.method ?? 'GET').toUpperCase();
     const url = parseInternalPath(pathname);
     const path = url.pathname;
@@ -64,24 +67,37 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         const info = await request.json('/api/info');
         return {
             healthy: true,
-            ...(readString(info, 'version') ? { version: readString(info, 'version') } : {})
+            ...((0, opencodeV2Utils_1.readString)(info, 'version') ? { version: (0, opencodeV2Utils_1.readString)(info, 'version') } : {})
         };
     }
     if (path === '/path' && method === 'GET') {
         const location = await request.json('/api/location');
-        return { directory: readNestedString(location, 'directory') };
+        return { directory: (0, opencodeV2Utils_1.readNestedString)(location, 'directory') };
+    }
+    if (path === '/config/sources' && method === 'GET') {
+        const entries = await request.json('/api/config');
+        return (0, opencodeV2Utils_1.readArray)(entries).flatMap((entry) => {
+            const type = (0, opencodeV2Utils_1.readString)(entry, 'type');
+            const pathname = (0, opencodeV2Utils_1.readString)(entry, 'path');
+            const absolute = node_path_1.posix.isAbsolute(pathname) ||
+                (node_path_1.win32.isAbsolute(pathname) && node_path_1.win32.parse(pathname).root.length > 1);
+            if ((type !== 'document' && type !== 'directory') || !absolute || pathname.includes('\0')) {
+                return [];
+            }
+            return [{ type, path: pathname }];
+        });
     }
     if (path === '/config/reload' && method === 'POST') {
         return request.noContent('/api/location/reload', { method: 'POST' });
     }
     if (path === '/session/status' && method === 'GET') {
         const payload = await request.json('/api/session/active');
-        const data = readRecord(payload)?.data;
-        if (!isRecord(data)) {
+        const data = (0, opencodeV2Utils_1.readRecord)(payload)?.data;
+        if (!(0, opencodeV2Utils_1.isRecord)(data)) {
             return {};
         }
         return Object.fromEntries(Object.entries(data).flatMap(([sessionID, value]) => {
-            const type = readString(value, 'type');
+            const type = (0, opencodeV2Utils_1.readString)(value, 'type');
             return type === 'running' ? [[sessionID, { type: 'busy' }]] : [];
         }));
     }
@@ -100,12 +116,12 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
                     : {})
             })
         });
-        return normalizeSessionInfo(readData(payload));
+        return (0, opencodeV2Messages_1.normalizeSessionInfo)((0, opencodeV2Utils_1.readData)(payload));
     }
     const sessionMatch = /^\/session\/([^/]+)$/.exec(path);
     if (sessionMatch && method === 'GET') {
         const payload = await request.json(`/api/session/${encodeURIComponent(decodeURIComponent(sessionMatch[1]))}`);
-        return normalizeSessionInfo(readData(payload));
+        return (0, opencodeV2Messages_1.normalizeSessionInfo)((0, opencodeV2Utils_1.readData)(payload));
     }
     if (sessionMatch && method === 'DELETE') {
         return request.json(`/api/session/${encodeURIComponent(decodeURIComponent(sessionMatch[1]))}`, { method: 'DELETE' });
@@ -119,10 +135,10 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
     if (exportMatch && method === 'GET') {
         const sessionID = decodeURIComponent(exportMatch[1]);
         const payload = await request.json(`/api/experimental/session/${encodeURIComponent(sessionID)}/export?sanitize=false`);
-        const transfer = readData(payload);
+        const transfer = (0, opencodeV2Utils_1.readData)(payload);
         return {
-            info: normalizeSessionInfo(readNested(transfer, 'info')),
-            messages: normalizeSessionMessages(readArray(readNested(transfer, 'messages')), sessionID)
+            info: (0, opencodeV2Messages_1.normalizeSessionInfo)((0, opencodeV2Utils_1.readNested)(transfer, 'info')),
+            messages: (0, opencodeV2Messages_1.normalizeSessionMessages)((0, opencodeV2Utils_1.readArray)((0, opencodeV2Utils_1.readNested)(transfer, 'messages')), sessionID)
         };
     }
     const diffMatch = /^\/session\/([^/]+)\/diff$/.exec(path);
@@ -139,7 +155,7 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         if (context)
             params.set('context', context);
         const payload = await request.json(`/api/session/${encodeURIComponent(sessionID)}/diff${queryString(params)}`);
-        return normalizeFileDiffs(readData(payload));
+        return (0, opencodeV2Messages_1.normalizeFileDiffs)((0, opencodeV2Utils_1.readData)(payload));
     }
     const revertMatch = /^\/session\/([^/]+)\/revert$/.exec(path);
     if (revertMatch && method === 'POST') {
@@ -153,7 +169,7 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
             })
         });
         const updated = await request.json(`/api/session/${encodeURIComponent(sessionID)}`);
-        return normalizeSessionInfo(readData(updated));
+        return (0, opencodeV2Messages_1.normalizeSessionInfo)((0, opencodeV2Utils_1.readData)(updated));
     }
     const unrevertMatch = /^\/session\/([^/]+)\/unrevert$/.exec(path);
     if (unrevertMatch && method === 'POST') {
@@ -162,7 +178,7 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
             method: 'DELETE'
         });
         const updated = await request.json(`/api/session/${encodeURIComponent(sessionID)}`);
-        return normalizeSessionInfo(readData(updated));
+        return (0, opencodeV2Messages_1.normalizeSessionInfo)((0, opencodeV2Utils_1.readData)(updated));
     }
     const forkMatch = /^\/session\/([^/]+)\/fork$/.exec(path);
     if (forkMatch && method === 'POST') {
@@ -170,9 +186,9 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         const body = parseBody(options?.body);
         const payload = await request.json(`/api/session/${encodeURIComponent(sessionID)}/fork`, {
             method: 'POST',
-            body: JSON.stringify(isNonEmptyString(body.messageID) ? { before: body.messageID } : {})
+            body: JSON.stringify((0, opencodeV2Utils_1.isNonEmptyString)(body.messageID) ? { before: body.messageID } : {})
         });
-        return normalizeSessionInfo(readData(payload));
+        return (0, opencodeV2Messages_1.normalizeSessionInfo)((0, opencodeV2Utils_1.readData)(payload));
     }
     const abortMatch = /^\/session\/([^/]+)\/abort$/.exec(path);
     if (abortMatch && method === 'POST') {
@@ -186,7 +202,7 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         const sessionID = decodeURIComponent(promptMatch[1]);
         const body = parseBody(options?.body);
         await applyPromptSelection(request, sessionID, body);
-        const prompt = promptFromV1Body(body);
+        const prompt = (0, opencodeV2Messages_1.promptFromV1Body)(body);
         return request.json(`/api/session/${encodeURIComponent(sessionID)}/prompt`, {
             method: 'POST',
             body: JSON.stringify(prompt)
@@ -197,20 +213,20 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         const sessionID = decodeURIComponent(commandMatch[1]);
         const body = parseBody(options?.body);
         await applyPromptSelection(request, sessionID, body);
-        const prompt = promptFromV1Body(body);
+        const prompt = (0, opencodeV2Messages_1.promptFromV1Body)(body);
         return request.json(`/api/session/${encodeURIComponent(sessionID)}/command`, {
             method: 'POST',
             body: JSON.stringify({
                 name: body.command,
-                text: isNonEmptyString(body.arguments) ? body.arguments : prompt.text,
+                text: (0, opencodeV2Utils_1.isNonEmptyString)(body.arguments) ? body.arguments : prompt.text,
                 ...(prompt.files.length > 0 ? { files: prompt.files } : {}),
-                delivery: isNonEmptyString(body.messageID) ? 'queue' : 'steer'
+                delivery: (0, opencodeV2Utils_1.isNonEmptyString)(body.messageID) ? 'queue' : 'steer'
             })
         });
     }
     if (path === '/permission' && method === 'GET') {
         const payload = await request.json('/api/permission/request');
-        return readArray(readNested(payload, 'data')).map(normalizePermissionRequest);
+        return (0, opencodeV2Utils_1.readArray)((0, opencodeV2Utils_1.readNested)(payload, 'data')).map(opencodeV2Messages_1.normalizePermissionRequest);
     }
     const permissionReplyMatch = /^\/permission\/([^/]+)\/reply$/.exec(path);
     if (permissionReplyMatch && method === 'POST') {
@@ -219,21 +235,21 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         const sessionID = query.get('sessionID') ??
             body.sessionID ??
             (await findPermissionSession(request, permissionID));
-        if (!isNonEmptyString(sessionID)) {
+        if (!(0, opencodeV2Utils_1.isNonEmptyString)(sessionID)) {
             throw new Error(`OpenCode V2 could not resolve the session for permission ${permissionID}.`);
         }
         return request.json(`/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(permissionID)}/reply`, {
             method: 'POST',
             body: JSON.stringify({
                 decision: body.reply,
-                ...(isNonEmptyString(body.message) ? { message: body.message } : {})
+                ...((0, opencodeV2Utils_1.isNonEmptyString)(body.message) ? { message: body.message } : {})
             })
         });
     }
     if (path === '/question' && method === 'GET') {
         const payload = await request.json('/api/form');
-        return readArray(readNested(payload, 'data')).flatMap((value) => {
-            const form = normalizeQuestionForm(value);
+        return (0, opencodeV2Utils_1.readArray)((0, opencodeV2Utils_1.readNested)(payload, 'data')).flatMap((value) => {
+            const form = (0, opencodeV2Messages_1.normalizeQuestionForm)(value);
             return form ? [form] : [];
         });
     }
@@ -245,7 +261,7 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
             throw new Error(`OpenCode V2 could not resolve the session for form ${formID}.`);
         }
         const detailPayload = await request.json(`/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}`);
-        const detail = readData(detailPayload);
+        const detail = (0, opencodeV2Utils_1.readData)(detailPayload);
         const body = parseBody(options?.body);
         const form = (0, opencodeV2Form_1.parseV2Form)(detail);
         if (!form)
@@ -275,73 +291,90 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         return request.json(`/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}${queryString(params)}`, { method: 'DELETE' });
     }
     if (path === '/provider' && method === 'GET') {
-        return providerPayload(await loadProviderSnapshot(state, request, options, defaultCwd, options?.forceRefresh === true));
+        return (0, opencodeV2Providers_1.providerPayload)(await (0, opencodeV2Providers_1.loadProviderSnapshot)(state, request, options, defaultCwd, options?.forceRefresh === true));
     }
     if (path === '/provider/auth' && method === 'GET') {
-        return providerAuthPayload(await loadProviderSnapshot(state, request, options, defaultCwd, options?.forceRefresh === true));
+        return (0, opencodeV2Providers_1.providerAuthPayload)(await (0, opencodeV2Providers_1.loadProviderSnapshot)(state, request, options, defaultCwd, options?.forceRefresh === true));
     }
     if (path === '/auth' && method === 'GET') {
-        return connectionEntries(await loadProviderSnapshot(state, request, options, defaultCwd, options?.forceRefresh === true));
+        return (0, opencodeV2Providers_1.connectionEntries)(await (0, opencodeV2Providers_1.loadProviderSnapshot)(state, request, options, defaultCwd, options?.forceRefresh === true));
+    }
+    const authKeyMatch = /^\/auth\/([^/]+)\/key$/.exec(path);
+    if (authKeyMatch && method === 'GET') {
+        // 仅在用户明确拉取上游模型时供宿主调用。
+        // 不把凭据值投影到 /auth、/provider 或响应缓存。
+        const providerID = decodeURIComponent(authKeyMatch[1]);
+        const snapshot = await (0, opencodeV2Providers_1.loadProviderSnapshot)(state, request, options, defaultCwd, true);
+        const integration = (0, opencodeV2Providers_1.findProviderIntegration)(snapshot, providerID);
+        if (!integration)
+            return {};
+        const integrationID = (0, opencodeV2Utils_1.readRequiredString)(integration, 'id');
+        const payload = await request.json('/api/credential');
+        const active = (0, opencodeV2Utils_1.readRecords)((0, opencodeV2Utils_1.readData)(payload)).filter((credential) => credential.active === true && (0, opencodeV2Utils_1.readString)(credential, 'integrationID') === integrationID);
+        if (active.length !== 1)
+            return {};
+        const value = (0, opencodeV2Utils_1.readNestedRecord)(active[0], 'value');
+        return value?.type === 'key' && (0, opencodeV2Utils_1.isNonEmptyString)(value.key) ? { key: value.key } : {};
     }
     const authMatch = /^\/auth\/([^/]+)$/.exec(path);
     if (authMatch && method === 'PUT') {
         const providerID = decodeURIComponent(authMatch[1]);
-        const snapshot = await loadProviderSnapshot(state, request, options, defaultCwd, true);
-        const integration = findProviderIntegration(snapshot, providerID);
+        const snapshot = await (0, opencodeV2Providers_1.loadProviderSnapshot)(state, request, options, defaultCwd, true);
+        const integration = (0, opencodeV2Providers_1.findProviderIntegration)(snapshot, providerID);
         if (!integration) {
             throw new Error(`OpenCode V2 integration ${providerID} was not found.`);
         }
-        const method = readIntegrationMethods(integration).find((entry) => entry.type === 'key');
+        const method = (0, opencodeV2Providers_1.readIntegrationMethods)(integration).find((entry) => entry.type === 'key');
         if (!method) {
             throw new Error(`OpenCode V2 integration ${providerID} does not support API-key authentication.`);
         }
         const body = parseBody(options?.body);
-        const key = readString(body, 'key');
+        const key = (0, opencodeV2Utils_1.readString)(body, 'key');
         if (!key) {
             throw new Error('OpenCode V2 API-key authentication requires a key.');
         }
-        const result = await request.json(`/api/integration/${encodeURIComponent(readRequiredString(integration, 'id'))}/connect/key`, {
+        const result = await request.json(`/api/integration/${encodeURIComponent((0, opencodeV2Utils_1.readRequiredString)(integration, 'id'))}/connect/key`, {
             method: 'POST',
             body: JSON.stringify({
                 key,
-                ...(isRecord(body.metadata) ? { answer: body.metadata } : {}),
+                ...((0, opencodeV2Utils_1.isRecord)(body.metadata) ? { answer: body.metadata } : {}),
                 label: 'API key'
             })
         });
-        clearProviderSnapshot(state);
+        (0, opencodeV2Providers_1.clearProviderSnapshot)(state);
         return result;
     }
     if (authMatch && method === 'DELETE') {
         const providerID = decodeURIComponent(authMatch[1]);
-        const snapshot = await loadProviderSnapshot(state, request, options, defaultCwd, true);
-        const integration = findProviderIntegration(snapshot, providerID);
+        const snapshot = await (0, opencodeV2Providers_1.loadProviderSnapshot)(state, request, options, defaultCwd, true);
+        const integration = (0, opencodeV2Providers_1.findProviderIntegration)(snapshot, providerID);
         if (!integration) {
             return undefined;
         }
-        const connectionIDs = readArray(integration.connections).flatMap((connection) => {
-            const record = readRecord(connection);
-            return record?.type === 'credential' && isNonEmptyString(record.id) ? [record.id] : [];
+        const connectionIDs = (0, opencodeV2Utils_1.readArray)(integration.connections).flatMap((connection) => {
+            const record = (0, opencodeV2Utils_1.readRecord)(connection);
+            return record?.type === 'credential' && (0, opencodeV2Utils_1.isNonEmptyString)(record.id) ? [record.id] : [];
         });
         for (const connectionID of connectionIDs) {
             await request.noContent(`/api/credential/${encodeURIComponent(connectionID)}`, {
                 method: 'DELETE'
             });
         }
-        clearProviderSnapshot(state);
+        (0, opencodeV2Providers_1.clearProviderSnapshot)(state);
         return undefined;
     }
     const oauthAuthorizeMatch = /^\/provider\/([^/]+)\/oauth\/authorize$/.exec(path);
     if (oauthAuthorizeMatch && method === 'POST') {
         const providerID = decodeURIComponent(oauthAuthorizeMatch[1]);
-        const snapshot = await loadProviderSnapshot(state, request, options, defaultCwd, true);
+        const snapshot = await (0, opencodeV2Providers_1.loadProviderSnapshot)(state, request, options, defaultCwd, true);
         options?.signal?.throwIfAborted();
-        const integration = findProviderIntegration(snapshot, providerID);
+        const integration = (0, opencodeV2Providers_1.findProviderIntegration)(snapshot, providerID);
         if (!integration)
             throw new Error(`OpenCode V2 integration ${providerID} was not found.`);
         const body = parseBody(options?.body);
         const methodIndex = typeof body.method === 'number' ? body.method : 0;
-        const authMethod = readProviderAuthMethods(integration)[methodIndex];
-        if (!authMethod || authMethod.type !== 'oauth' || !isNonEmptyString(authMethod.id)) {
+        const authMethod = (0, opencodeV2Providers_1.readProviderAuthMethods)(integration)[methodIndex];
+        if (!authMethod || authMethod.type !== 'oauth' || !(0, opencodeV2Utils_1.isNonEmptyString)(authMethod.id)) {
             throw new Error(`OpenCode V2 OAuth method ${String(methodIndex)} was not found.`);
         }
         const answer = (0, opencodeV2Form_1.isV2FormAnswer)(body.inputs) ? body.inputs : {};
@@ -350,7 +383,7 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
             if (invalid)
                 throw new Error(invalid);
         }
-        const integrationID = readRequiredString(integration, 'id');
+        const integrationID = (0, opencodeV2Utils_1.readRequiredString)(integration, 'id');
         const cwd = options?.cwd ?? defaultCwd;
         // Keep admission alive long enough to receive ownership of the native ID.
         // A close during this POST is followed by DELETE as soon as its ID arrives.
@@ -366,8 +399,8 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         finally {
             clearTimeout(timer);
         }
-        const native = readData(payload);
-        const attemptID = readRequiredString(native, 'attemptID');
+        const native = (0, opencodeV2Utils_1.readData)(payload);
+        const attemptID = (0, opencodeV2Utils_1.readRequiredString)(native, 'attemptID');
         const scopeKey = oauthScopeKey(endpoint, cwd, providerID, methodIndex);
         const key = oauthAttemptKey(scopeKey, attemptID);
         const attempt = {
@@ -377,13 +410,13 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         state.oauthAttempts.set(key, attempt);
         try {
             if (options?.signal?.aborted || state.disposed)
-                throw oauthAbortError();
+                throw (0, opencodeV2Utils_1.oauthAbortError)();
             const time = readOAuthTime(native);
-            const url = readRequiredString(native, 'url');
-            const mode = readString(native, 'mode');
+            const url = (0, opencodeV2Utils_1.readRequiredString)(native, 'url');
+            const mode = (0, opencodeV2Utils_1.readString)(native, 'mode');
             if (mode !== 'code' && mode !== 'auto')
                 throw new Error('OpenCode returned an invalid OAuth attempt mode.');
-            return { attemptID, time, url, instructions: readString(native, 'instructions'), method: mode };
+            return { attemptID, time, url, instructions: (0, opencodeV2Utils_1.readString)(native, 'instructions'), method: mode };
         }
         catch (error) {
             await cancelOAuthAttempt(state, fetcher, attempt).catch((cleanupError) => {
@@ -398,7 +431,7 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         const body = parseBody(options?.body);
         const methodIndex = typeof body.method === 'number' ? body.method : 0;
         const scopeKey = oauthScopeKey(endpoint, options?.cwd ?? defaultCwd, providerID, methodIndex);
-        const matches = [...state.oauthAttempts.values()].filter((attempt) => attempt.scopeKey === scopeKey && (!isNonEmptyString(body.attemptID) || attempt.attemptID === body.attemptID));
+        const matches = [...state.oauthAttempts.values()].filter((attempt) => attempt.scopeKey === scopeKey && (!(0, opencodeV2Utils_1.isNonEmptyString)(body.attemptID) || attempt.attemptID === body.attemptID));
         if (matches.length !== 1) {
             if (oauthActionMatch[2] === 'cancel' && matches.length === 0)
                 return true;
@@ -411,19 +444,19 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
         }
         if (attempt.callback)
             return attempt.callback;
-        const promise = completeOAuthAttempt(state, fetcher, attempt, options?.signal, isNonEmptyString(body.code) ? body.code : undefined);
+        const promise = completeOAuthAttempt(state, fetcher, attempt, options?.signal, (0, opencodeV2Utils_1.isNonEmptyString)(body.code) ? body.code : undefined);
         attempt.callback = promise;
         return promise;
     }
     if (path === '/model' && method === 'GET') {
         const payload = await request.json('/api/model');
-        return readRecords(readNested(payload, 'data')).map(normalizeModelEntry);
+        return (0, opencodeV2Utils_1.readRecords)((0, opencodeV2Utils_1.readNested)(payload, 'data')).map(opencodeV2Providers_1.normalizeModelEntry);
     }
     if (path === '/agent' && method === 'GET') {
         const payload = await request.json('/api/agent');
-        return readArray(readNested(payload, 'data')).flatMap((agent) => {
-            const record = readRecord(agent);
-            const id = readString(record, 'id') || readString(record, 'name');
+        return (0, opencodeV2Utils_1.readArray)((0, opencodeV2Utils_1.readNested)(payload, 'data')).flatMap((agent) => {
+            const record = (0, opencodeV2Utils_1.readRecord)(agent);
+            const id = (0, opencodeV2Utils_1.readString)(record, 'id') || (0, opencodeV2Utils_1.readString)(record, 'name');
             if (!id || record?.hidden === true) {
                 return [];
             }
@@ -431,38 +464,38 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
                 {
                     id,
                     name: id,
-                    displayName: readString(record, 'name'),
-                    isPrimary: readString(record, 'mode') !== 'subagent',
-                    description: readString(record, 'description')
+                    displayName: (0, opencodeV2Utils_1.readString)(record, 'name'),
+                    isPrimary: (0, opencodeV2Utils_1.readString)(record, 'mode') !== 'subagent',
+                    description: (0, opencodeV2Utils_1.readString)(record, 'description')
                 }
             ];
         });
     }
     if (path === '/command' && method === 'GET') {
         const payload = await request.json('/api/command');
-        return readArray(readNested(payload, 'data'));
+        return (0, opencodeV2Utils_1.readArray)((0, opencodeV2Utils_1.readNested)(payload, 'data'));
     }
     if (path === '/skill' && method === 'GET') {
         const payload = await request.json('/api/skill');
-        return readArray(readNested(payload, 'data')).map((skill) => ({
-            name: readString(skill, 'name') || readString(skill, 'id'),
-            description: readString(skill, 'description'),
-            location: readString(skill, 'path')
+        return (0, opencodeV2Utils_1.readArray)((0, opencodeV2Utils_1.readNested)(payload, 'data')).map((skill) => ({
+            name: (0, opencodeV2Utils_1.readString)(skill, 'name') || (0, opencodeV2Utils_1.readString)(skill, 'id'),
+            description: (0, opencodeV2Utils_1.readString)(skill, 'description'),
+            location: (0, opencodeV2Utils_1.readString)(skill, 'path')
         }));
     }
     if (path === '/mcp' && method === 'GET') {
         const payload = await request.json('/api/mcp');
-        return Object.fromEntries(readArray(readNested(payload, 'data')).flatMap((server) => {
-            const name = readString(server, 'name');
+        return Object.fromEntries((0, opencodeV2Utils_1.readArray)((0, opencodeV2Utils_1.readNested)(payload, 'data')).flatMap((server) => {
+            const name = (0, opencodeV2Utils_1.readString)(server, 'name');
             if (!name)
                 return [];
-            const status = readNestedRecord(server, 'status');
+            const status = (0, opencodeV2Utils_1.readNestedRecord)(server, 'status');
             return [
                 [
                     name,
                     {
-                        status: readString(status, 'status') || 'unknown',
-                        ...(isNonEmptyString(status?.error) ? { error: status.error } : {})
+                        status: (0, opencodeV2Utils_1.readString)(status, 'status') || 'unknown',
+                        ...((0, opencodeV2Utils_1.isNonEmptyString)(status?.error) ? { error: status.error } : {})
                     }
                 ]
             ];
@@ -477,148 +510,6 @@ async function requestOpencodeV2Json(state, fetcher, endpoint, pathname, options
 }
 async function requestOpencodeV2NoContent(state, fetcher, endpoint, pathname, options, defaultCwd) {
     await requestOpencodeV2Json(state, fetcher, endpoint, pathname, options, defaultCwd);
-}
-function normalizeSessionMessages(value, sessionID) {
-    const result = [];
-    let currentUserMessageID;
-    let turnAssistant;
-    for (const item of value) {
-        const message = readRecord(item);
-        if (!message) {
-            continue;
-        }
-        const type = readString(message, 'type');
-        const id = readString(message, 'id');
-        if (!id) {
-            continue;
-        }
-        const time = readNestedRecord(message, 'time') ?? { created: 0 };
-        const completed = readFinite(time.completed);
-        if (type === 'user') {
-            currentUserMessageID = id;
-            result.push({
-                info: {
-                    id,
-                    sessionID,
-                    role: 'user',
-                    time
-                },
-                parts: userMessageParts(message, sessionID)
-            });
-            continue;
-        }
-        if (type === 'assistant') {
-            const model = readNestedRecord(message, 'model');
-            const content = readArray(message.content);
-            const parts = content.map((part, index) => assistantMessagePart(part, id, sessionID, index));
-            const errorMessage = structuredErrorMessage(message.error);
-            if (errorMessage) {
-                parts.push({
-                    id: `${id}-error`,
-                    type: 'text',
-                    text: `\n\n运行错误：${errorMessage}`,
-                    sessionID,
-                    messageID: id
-                });
-            }
-            if (parts.length === 0) {
-                continue;
-            }
-            const normalized = {
-                info: {
-                    id,
-                    sessionID,
-                    role: 'assistant',
-                    ...(currentUserMessageID ? { parentID: currentUserMessageID } : {}),
-                    agent: readString(message, 'agent'),
-                    ...(model?.id ? { modelID: readString(model, 'id') } : {}),
-                    ...(model?.providerID ? { providerID: readString(model, 'providerID') } : {}),
-                    finish: readString(message, 'finish'),
-                    cost: typeof message.cost === 'number' ? message.cost : 0,
-                    tokens: readRecord(message.tokens) ?? {},
-                    ...(isRecord(message.error) ? { error: message.error } : {}),
-                    time: {
-                        ...time,
-                        ...(completed !== undefined ? { completed } : {})
-                    }
-                },
-                parts
-            };
-            result.push(normalized);
-            turnAssistant = normalized;
-            continue;
-        }
-        if (type === 'idle') {
-            const outcome = readString(message, 'outcome');
-            if (!['succeeded', 'failed', 'interrupted'].includes(outcome))
-                continue;
-            const errorMessage = structuredErrorMessage(message.error);
-            const terminalText = outcome === 'failed'
-                ? `\n\n运行错误：${errorMessage || '运行失败。'}`
-                : outcome === 'interrupted' ? '\n\n运行已停止。' : undefined;
-            if (!turnAssistant && terminalText) {
-                turnAssistant = {
-                    info: {
-                        id: `${id}-result`, sessionID, role: 'assistant',
-                        ...(currentUserMessageID ? { parentID: currentUserMessageID } : {}), time
-                    },
-                    parts: []
-                };
-                result.push(turnAssistant);
-            }
-            if (turnAssistant) {
-                turnAssistant.info.turnOutcome = outcome;
-                turnAssistant.info.finish = outcome === 'succeeded'
-                    ? turnAssistant.info.finish || 'stop' : outcome;
-                turnAssistant.info.time = {
-                    ...readRecord(turnAssistant.info.time),
-                    completed: readFinite(time.created)
-                };
-                if (isRecord(message.error))
-                    turnAssistant.info.error = message.error;
-                if (terminalText && !turnAssistant.parts.some((part) => part.text === terminalText)) {
-                    turnAssistant.parts.push({
-                        id: `${id}-outcome`, type: 'text', text: terminalText,
-                        sessionID, messageID: turnAssistant.info.id
-                    });
-                }
-            }
-            // Keep the native marker in the data contract for recovery/export. The
-            // transcript renderer hides it after applying its outcome above.
-            result.push({
-                info: { ...message, sessionID, ...(currentUserMessageID ? { parentID: currentUserMessageID } : {}) },
-                parts: []
-            });
-            turnAssistant = undefined;
-            continue;
-        }
-        if (type === 'shell') {
-            result.push({
-                info: {
-                    id,
-                    sessionID,
-                    role: 'assistant',
-                    ...(currentUserMessageID ? { parentID: currentUserMessageID } : {}),
-                    time
-                },
-                parts: [
-                    {
-                        id,
-                        sessionID,
-                        messageID: id,
-                        type: 'tool',
-                        tool: 'shell',
-                        state: {
-                            status: readString(message, 'status') || 'unknown',
-                            input: { command: readString(message, 'command') },
-                            output: shellOutput(message)
-                        }
-                    }
-                ]
-            });
-        }
-    }
-    return result;
 }
 function createRawRequest(fetcher, endpoint, options, defaultCwd, forceCwd = false) {
     const cwd = forceCwd
@@ -696,20 +587,20 @@ async function listSessions(request, options, defaultCwd) {
             params.set('directory', directory);
         }
         const payload = await request.json(`/api/session?${params.toString()}`);
-        sessions.push(...readRecords(readRecord(payload)?.data));
-        cursor = readNestedString(readRecord(payload)?.cursor, 'next');
+        sessions.push(...(0, opencodeV2Utils_1.readRecords)((0, opencodeV2Utils_1.readRecord)(payload)?.data));
+        cursor = (0, opencodeV2Utils_1.readNestedString)((0, opencodeV2Utils_1.readRecord)(payload)?.cursor, 'next');
         if (!cursor) {
             break;
         }
     }
     return sessions.map((session) => {
-        const info = normalizeSessionInfo(session);
+        const info = (0, opencodeV2Messages_1.normalizeSessionInfo)(session);
         return {
             ...info,
             projectId: info.projectID,
             directory: info.directory,
-            updated: timestampToIso(readNestedRecord(session, 'time')?.updated),
-            created: timestampToIso(readNestedRecord(session, 'time')?.created)
+            updated: (0, opencodeV2Utils_1.timestampToIso)((0, opencodeV2Utils_1.readNestedRecord)(session, 'time')?.updated),
+            created: (0, opencodeV2Utils_1.timestampToIso)((0, opencodeV2Utils_1.readNestedRecord)(session, 'time')?.created)
         };
     });
 }
@@ -725,170 +616,25 @@ async function requestAllMessages(request, sessionID) {
             params.set('order', 'desc');
         }
         const payload = await request.json(`/api/session/${encodeURIComponent(sessionID)}/message?${params.toString()}`);
-        messages.push(...readRecords(readRecord(payload)?.data));
-        cursor = readNestedString(readRecord(payload)?.cursor, 'next');
+        messages.push(...(0, opencodeV2Utils_1.readRecords)((0, opencodeV2Utils_1.readRecord)(payload)?.data));
+        cursor = (0, opencodeV2Utils_1.readNestedString)((0, opencodeV2Utils_1.readRecord)(payload)?.cursor, 'next');
         if (!cursor) {
             break;
         }
     }
     messages.reverse();
-    return normalizeSessionMessages(messages, sessionID);
-}
-function normalizeSessionInfo(value) {
-    const info = readRecord(value) ?? {};
-    const time = readNestedRecord(info, 'time') ?? {};
-    const location = readNestedRecord(info, 'location');
-    return {
-        ...info,
-        id: readString(info, 'id'),
-        title: readString(info, 'title') || readString(info, 'id'),
-        directory: readString(location, 'directory'),
-        time: {
-            created: readFinite(time.created),
-            updated: readFinite(time.updated),
-            ...(readFinite(time.idle) !== undefined ? { idle: readFinite(time.idle) } : {})
-        }
-    };
-}
-function normalizeFileDiffs(value) {
-    return readArray(value).flatMap((item) => {
-        const diff = readRecord(item);
-        if (!diff || !isNonEmptyString(diff.file) || !isNonEmptyString(diff.patch)) {
-            return [];
-        }
-        return [
-            {
-                file: diff.file,
-                patch: diff.patch,
-                additions: readFinite(diff.additions) ?? 0,
-                deletions: readFinite(diff.deletions) ?? 0,
-                status: readString(diff, 'status')
-            }
-        ];
-    });
-}
-function userMessageParts(message, sessionID) {
-    const id = readRequiredString(message, 'id');
-    const parts = [];
-    const files = readArray(message.files);
-    files.forEach((value, index) => {
-        const file = readRecord(value);
-        const url = readString(file, 'uri');
-        if (!url)
-            return;
-        parts.push({
-            id: `${id}-file-${String(index)}`,
-            type: 'file',
-            url,
-            filename: readString(file, 'name') || fileNameFromURI(url),
-            mime: guessMimeType(url),
-            sessionID,
-            messageID: id
-        });
-    });
-    parts.push({
-        id: `${id}-text`,
-        type: 'text',
-        text: readString(message, 'text'),
-        sessionID,
-        messageID: id
-    });
-    return parts;
-}
-function assistantMessagePart(value, messageID, sessionID, ordinal) {
-    const part = readRecord(value) ?? {};
-    const type = readString(part, 'type');
-    const id = `${messageID}-${type || 'part'}-${String(ordinal)}`;
-    if (type === 'text') {
-        return {
-            id,
-            type: 'text',
-            text: readString(part, 'text'),
-            sessionID,
-            messageID
-        };
-    }
-    if (type === 'reasoning') {
-        return {
-            id,
-            type: 'reasoning',
-            text: readString(part, 'text'),
-            time: readRecord(part.time) ?? {},
-            sessionID,
-            messageID
-        };
-    }
-    if (type === 'tool') {
-        const state = readRecord(part.state) ?? {};
-        return {
-            id,
-            type: 'tool',
-            tool: readString(part, 'name') || 'tool',
-            callID: readString(part, 'id'),
-            state: {
-                ...state,
-                ...(contentToText(state.content) !== undefined
-                    ? { output: contentToText(state.content) }
-                    : {})
-            },
-            time: readRecord(part.time) ?? {},
-            sessionID,
-            messageID
-        };
-    }
-    return {
-        id,
-        type,
-        ...part,
-        sessionID,
-        messageID
-    };
-}
-function shellOutput(message) {
-    const output = readRecord(message.output);
-    if (output) {
-        return readString(output, 'text') || contentToText(output) || '';
-    }
-    return typeof message.output === 'string' ? message.output : '';
-}
-function promptFromV1Body(body) {
-    const parts = readArray(body.parts);
-    const text = parts
-        .filter((part) => readString(part, 'type') === 'text')
-        .map((part) => readString(part, 'text'))
-        .join('');
-    const files = parts.flatMap((value) => {
-        const part = readRecord(value);
-        if (!part)
-            return [];
-        const uri = readString(part, 'url');
-        if (!uri)
-            return [];
-        return [
-            {
-                uri,
-                ...(isNonEmptyString(part.filename) ? { name: part.filename } : {}),
-                ...(isNonEmptyString(part.mime) ? { description: part.mime } : {})
-            }
-        ];
-    });
-    return {
-        ...(isNonEmptyString(body.messageID) ? { id: body.messageID } : {}),
-        text,
-        files,
-        delivery: isNonEmptyString(body.messageID) ? 'queue' : 'steer'
-    };
+    return (0, opencodeV2Messages_1.normalizeSessionMessages)(messages, sessionID);
 }
 async function applyPromptSelection(request, sessionID, body) {
-    if (isNonEmptyString(body.agent)) {
+    if ((0, opencodeV2Utils_1.isNonEmptyString)(body.agent)) {
         await request.noContent(`/api/session/${encodeURIComponent(sessionID)}/agent`, {
             method: 'POST',
             body: JSON.stringify({ agent: body.agent })
         });
     }
-    const model = readRecord(body.model);
-    const providerID = readString(model, 'providerID');
-    const modelID = readString(model, 'modelID') || readString(model, 'id');
+    const model = (0, opencodeV2Utils_1.readRecord)(body.model);
+    const providerID = (0, opencodeV2Utils_1.readString)(model, 'providerID');
+    const modelID = (0, opencodeV2Utils_1.readString)(model, 'modelID') || (0, opencodeV2Utils_1.readString)(model, 'id');
     if (providerID && modelID) {
         await request.noContent(`/api/session/${encodeURIComponent(sessionID)}/model`, {
             method: 'POST',
@@ -896,7 +642,7 @@ async function applyPromptSelection(request, sessionID, body) {
                 model: {
                     providerID,
                     id: modelID,
-                    ...(isNonEmptyString(body.variant) ? { variant: body.variant } : {})
+                    ...((0, opencodeV2Utils_1.isNonEmptyString)(body.variant) ? { variant: body.variant } : {})
                 }
             })
         });
@@ -904,309 +650,8 @@ async function applyPromptSelection(request, sessionID, body) {
 }
 async function findPermissionSession(request, permissionID) {
     const payload = await request.json('/api/permission/request');
-    const match = readArray(readNested(payload, 'data')).find((item) => readString(item, 'id') === permissionID);
-    return readString(match, 'sessionID') || undefined;
-}
-function normalizePermissionRequest(value) {
-    const request = readRecord(value) ?? {};
-    return {
-        ...request,
-        permission: readString(request, 'action') || 'tool',
-        patterns: readArray(request.resources).filter((item) => typeof item === 'string')
-    };
-}
-function normalizeQuestionForm(value) {
-    const form = (0, opencodeV2Form_1.parseV2Form)(value);
-    return form ? {
-        id: form.id, sessionID: form.sessionID, title: form.title,
-        metadata: form.metadata, questions: (0, opencodeV2Form_1.v2LegacyQuestions)(form), form
-    } : undefined;
-}
-async function loadProviderSnapshot(state, request, options, defaultCwd, force = false) {
-    const scopedCwd = options?.cwd ?? defaultCwd;
-    const cacheKey = `location:${scopedCwd ?? ''}`;
-    const cached = state.providerCache.get(cacheKey);
-    const cacheTtl = cached?.empty
-        ? EMPTY_PROVIDER_CACHE_TTL_MS
-        : PROVIDER_CACHE_TTL_MS;
-    if (!force && cached && Date.now() - cached.loadedAt < cacheTtl) {
-        return cached.promise;
-    }
-    const initial = Promise.all([
-        request.json('/api/provider'),
-        request.json('/api/model'),
-        request.json('/api/integration')
-    ]).then(async ([providerPayload, modelPayload, integrationPayload]) => {
-        let providers = readRecords(readNested(providerPayload, 'data'));
-        const models = readRecords(readNested(modelPayload, 'data'));
-        for (const waitMs of PROVIDER_SETTLE_RETRY_DELAYS_MS) {
-            if (providers.length > 0) {
-                break;
-            }
-            await delay(waitMs);
-            const retriedProviderPayload = await request.json('/api/provider');
-            providers = readRecords(readNested(retriedProviderPayload, 'data'));
-        }
-        return {
-            providers,
-            models,
-            integrations: readRecords(readNested(integrationPayload, 'data'))
-        };
-    });
-    const promise = initial.then((snapshot) => {
-        const empty = snapshot.providers.length === 0;
-        state.providerCache.set(cacheKey, {
-            loadedAt: Date.now(),
-            promise: Promise.resolve(snapshot),
-            empty
-        });
-        return snapshot;
-    });
-    state.providerCache.set(cacheKey, {
-        loadedAt: Date.now(),
-        promise,
-        empty: false
-    });
-    // A transient provider/model/integration failure must not be cached: the
-    // rejected promise would otherwise fail every provider read for the TTL.
-    promise.catch(() => {
-        if (state.providerCache.get(cacheKey)?.promise === promise) {
-            state.providerCache.delete(cacheKey);
-        }
-    });
-    return promise;
-}
-function clearProviderSnapshot(state) {
-    state.providerCache.clear();
-}
-function providerPayload(snapshot) {
-    const modelsByProvider = groupModels(snapshot.models);
-    return {
-        all: snapshot.providers.map((provider) => {
-            const id = readString(provider, 'id');
-            const settings = readNestedRecord(provider, 'settings');
-            return {
-                id,
-                name: readString(provider, 'name') || id,
-                source: isNonEmptyString(readString(provider, 'integrationID'))
-                    ? 'builtin'
-                    : 'config',
-                npm: readString(provider, 'package'),
-                api: readString(settings, 'baseURL'),
-                models: Object.fromEntries((modelsByProvider.get(id) ?? []).map((model) => [
-                    readString(model, 'id'),
-                    providerModelDefinition(model)
-                ]))
-            };
-        }),
-        connected: snapshot.providers.flatMap((provider) => {
-            const id = readString(provider, 'id');
-            const integration = findProviderIntegration(snapshot, id);
-            return id && readArray(integration?.connections).length > 0 ? [id] : [];
-        })
-    };
-}
-function providerAuthPayload(snapshot) {
-    return Object.fromEntries(snapshot.providers.flatMap((provider) => {
-        const providerID = readString(provider, 'id');
-        // V2 creates integrations for custom providers too, so only built-in
-        // providers (those with an integrationID) may expose auth methods here.
-        if (!isNonEmptyString(readString(provider, 'integrationID'))) {
-            return [];
-        }
-        const integration = findProviderIntegration(snapshot, providerID);
-        if (!providerID || !integration)
-            return [];
-        const methods = readProviderAuthMethods(integration).flatMap((method) => {
-            if (method.type === 'key') {
-                return [
-                    {
-                        type: 'api',
-                        label: readString(method, 'label') || 'API key',
-                        prompts: authPrompts(method),
-                        fields: (0, opencodeV2Form_1.isV2FormFields)(method.form) ? method.form : []
-                    }
-                ];
-            }
-            if (method.type === 'oauth') {
-                return [
-                    {
-                        type: 'oauth',
-                        label: readString(method, 'label') || 'OAuth',
-                        prompts: authPrompts(method),
-                        fields: (0, opencodeV2Form_1.isV2FormFields)(method.form) ? method.form : []
-                    }
-                ];
-            }
-            return [];
-        });
-        return methods.length > 0 ? [[providerID, methods]] : [];
-    }));
-}
-function connectionEntries(snapshot) {
-    return snapshot.providers.flatMap((provider) => {
-        const providerID = readString(provider, 'id');
-        const integration = findProviderIntegration(snapshot, providerID);
-        return readArray(integration?.connections).flatMap((value) => {
-            const connection = readRecord(value);
-            if (connection?.type !== 'credential')
-                return [];
-            return [
-                {
-                    id: providerID,
-                    label: readString(provider, 'name') || providerID,
-                    type: readString(connection, 'method') === 'oauth' ? 'oauth' : 'api'
-                }
-            ];
-        });
-    });
-}
-function findProviderIntegration(snapshot, providerID) {
-    const provider = snapshot.providers.find((item) => readString(item, 'id') === providerID);
-    const integrationID = readString(provider, 'integrationID');
-    return snapshot.integrations.find((integration) => {
-        const id = readString(integration, 'id');
-        return ((integrationID && id === integrationID) ||
-            id === providerID ||
-            readString(provider, 'canonical') === id);
-    });
-}
-function readIntegrationMethods(integration) {
-    return readRecords(integration.methods);
-}
-function readProviderAuthMethods(integration) {
-    return readIntegrationMethods(integration).filter((method) => method.type === 'key' || method.type === 'oauth');
-}
-function groupModels(models) {
-    const result = new Map();
-    for (const model of models) {
-        const providerID = readString(model, 'providerID');
-        if (!providerID)
-            continue;
-        const list = result.get(providerID) ?? [];
-        list.push(model);
-        result.set(providerID, list);
-    }
-    return result;
-}
-function providerModelDefinition(model) {
-    const capabilities = readNestedRecord(model, 'capabilities') ?? {};
-    const compatibility = readNestedRecord(model, 'compatibility') ?? {};
-    const cost = readArray(model.cost)[0];
-    const limit = readNestedRecord(model, 'limit') ?? {};
-    return {
-        name: readString(model, 'name') || readString(model, 'id'),
-        family: readString(model, 'family'),
-        release_date: timestampToIso(readNestedRecord(model, 'time')?.released),
-        status: readString(model, 'status'),
-        capabilities: {
-            toolcall: capabilities.tools === true,
-            attachment: readArray(capabilities.input).includes('image'),
-            reasoning: readString(compatibility, 'reasoningField').length > 0 ||
-                readArray(model.variants).length > 0,
-            temperature: capabilities.temperature
-        },
-        modalities: {
-            input: readArray(capabilities.input),
-            output: readArray(capabilities.output)
-        },
-        cost: normalizeModelCost(cost),
-        limit: {
-            context: readFinite(limit.context),
-            output: readFinite(limit.output)
-        },
-        variants: normalizeModelVariants(model.variants)
-    };
-}
-function normalizeModelVariants(value) {
-    const variants = {};
-    for (const rawVariant of readArray(value)) {
-        const variant = readRecord(rawVariant);
-        const id = readString(variant, 'id');
-        if (!variant || !id)
-            continue;
-        variants[id] = {
-            ...(readRecord(variant.settings) ?? {}),
-            ...(readRecord(variant.headers) ? { headers: variant.headers } : {}),
-            ...(readRecord(variant.body) ? { options: variant.body } : {})
-        };
-    }
-    return variants;
-}
-function normalizeModelCost(value) {
-    const cost = readRecord(value);
-    if (!cost)
-        return undefined;
-    const cache = readNestedRecord(cost, 'cache');
-    return {
-        input: readFinite(cost.input),
-        output: readFinite(cost.output),
-        cache_read: readFinite(cache?.read),
-        cache_write: readFinite(cache?.write)
-    };
-}
-function normalizeModelEntry(model) {
-    const providerID = readString(model, 'providerID');
-    const id = readString(model, 'id');
-    const compatibility = readNestedRecord(model, 'compatibility');
-    return {
-        name: `${providerID}/${id}`,
-        providerID,
-        variants: readArray(model.variants).flatMap((variant) => {
-            const variantID = readString(variant, 'id');
-            return variantID ? [variantID] : [];
-        }),
-        supportsThinking: readString(compatibility, 'reasoningField').length > 0 ||
-            readArray(model.variants).length > 0,
-        contextWindow: readFinite(readNestedRecord(model, 'limit')?.context)
-    };
-}
-function authPrompts(method) {
-    return readArray(method.form).flatMap((value) => {
-        const field = readRecord(value);
-        const key = readString(field, 'key');
-        if (!field ||
-            !key ||
-            field.type === 'external' ||
-            field.type === 'boolean' ||
-            field.hidden === true) {
-            return [];
-        }
-        const options = readArray(field.options).flatMap((value) => {
-            const option = readRecord(value);
-            if (!option)
-                return [];
-            const optionValue = readString(option, 'value');
-            return optionValue
-                ? [
-                    {
-                        label: readString(option, 'label') || optionValue,
-                        value: optionValue,
-                        ...(isNonEmptyString(option.description) ? { hint: option.description } : {})
-                    }
-                ]
-                : [];
-        });
-        const when = readArray(field.when)[0];
-        return [
-            {
-                type: options.length > 0 ? 'select' : 'text',
-                key,
-                message: readString(field, 'description') || readString(field, 'title') || key,
-                ...(isNonEmptyString(field.placeholder) ? { placeholder: field.placeholder } : {}),
-                ...(options.length > 0 ? { options } : {}),
-                ...(isRecord(when)
-                    ? {
-                        when: {
-                            key: readString(when, 'key'),
-                            op: readString(when, 'op'),
-                            value: when.value
-                        }
-                    }
-                    : {})
-            }
-        ];
-    });
+    const match = (0, opencodeV2Utils_1.readArray)((0, opencodeV2Utils_1.readNested)(payload, 'data')).find((item) => (0, opencodeV2Utils_1.readString)(item, 'id') === permissionID);
+    return (0, opencodeV2Utils_1.readString)(match, 'sessionID') || undefined;
 }
 function oauthScopeKey(endpoint, cwd, providerID, methodIndex) {
     return JSON.stringify([endpoint.baseUrl, cwd ?? '', providerID, methodIndex]);
@@ -1218,7 +663,7 @@ function requiresProviderLocation(pathname) {
     return (pathname === '/provider' ||
         pathname === '/provider/auth' ||
         pathname === '/auth' ||
-        /^\/auth\/[^/]+$/.test(pathname) ||
+        /^\/auth\/[^/]+(?:\/key)?$/.test(pathname) ||
         /^\/provider\/[^/]+\/oauth\/(?:authorize|callback|cancel)$/.test(pathname));
 }
 async function cancelOAuthAttempt(state, fetcher, attempt) {
@@ -1243,17 +688,12 @@ function oauthAttemptPath(attempt) {
     return `/api/integration/${encodeURIComponent(attempt.integrationID)}/connect/oauth/${encodeURIComponent(attempt.attemptID)}`;
 }
 function readOAuthTime(value) {
-    const time = readNestedRecord(value, 'time');
-    const created = readFinite(time?.created);
-    const expires = readFinite(time?.expires);
+    const time = (0, opencodeV2Utils_1.readNestedRecord)(value, 'time');
+    const created = (0, opencodeV2Utils_1.readFinite)(time?.created);
+    const expires = (0, opencodeV2Utils_1.readFinite)(time?.expires);
     if (created === undefined || expires === undefined)
         throw new Error('OpenCode returned invalid OAuth attempt timing.');
     return { created, expires };
-}
-function oauthAbortError() {
-    const error = new Error('OpenCode OAuth authorization was cancelled.');
-    error.name = 'AbortError';
-    return error;
 }
 async function completeOAuthAttempt(state, fetcher, attempt, callerSignal, code) {
     const signal = callerSignal
@@ -1266,21 +706,21 @@ async function completeOAuthAttempt(state, fetcher, attempt, callerSignal, code)
             await request.noContent(`${basePath}/complete`, { method: 'POST', body: JSON.stringify({ code }) });
         while (true) {
             if (signal.aborted || attempt.cancelled || state.disposed)
-                throw oauthAbortError();
+                throw (0, opencodeV2Utils_1.oauthAbortError)();
             const payload = await request.json(basePath);
             if (signal.aborted || attempt.cancelled || state.disposed)
-                throw oauthAbortError();
-            const detail = readData(payload);
-            const status = readNestedString(detail, 'status');
+                throw (0, opencodeV2Utils_1.oauthAbortError)();
+            const detail = (0, opencodeV2Utils_1.readData)(payload);
+            const status = (0, opencodeV2Utils_1.readNestedString)(detail, 'status');
             if (status === 'complete') {
                 settled = true;
-                clearProviderSnapshot(state);
+                (0, opencodeV2Providers_1.clearProviderSnapshot)(state);
                 return true;
             }
             if (status === 'failed' || status === 'expired') {
                 settled = true;
                 throw new Error(status === 'failed'
-                    ? readNestedString(detail, 'message') || 'OpenCode OAuth authorization failed.'
+                    ? (0, opencodeV2Utils_1.readNestedString)(detail, 'message') || 'OpenCode OAuth authorization failed.'
                     : 'OpenCode OAuth authorization expired. Start authorization again.');
             }
             if (status !== 'pending')
@@ -1288,7 +728,7 @@ async function completeOAuthAttempt(state, fetcher, attempt, callerSignal, code)
             const time = readOAuthTime(detail);
             if (Date.now() >= time.expires)
                 throw new Error('OpenCode OAuth authorization expired. Start authorization again.');
-            await delay(Math.min(OAUTH_POLL_INTERVAL_MS, time.expires - Date.now()), signal);
+            await (0, opencodeV2Utils_1.delay)(Math.min(OAUTH_POLL_INTERVAL_MS, time.expires - Date.now()), signal);
         }
     }
     catch (error) {
@@ -1298,7 +738,7 @@ async function completeOAuthAttempt(state, fetcher, attempt, callerSignal, code)
                 console.warn('[opencode-ui] OAuth attempt cleanup failed:', cleanupError instanceof Error ? cleanupError.message : String(cleanupError));
             });
         }
-        throw aborted ? oauthAbortError() : error;
+        throw aborted ? (0, opencodeV2Utils_1.oauthAbortError)() : error;
     }
     finally {
         if (settled)
@@ -1308,7 +748,7 @@ async function completeOAuthAttempt(state, fetcher, attempt, callerSignal, code)
 async function disposeOpencodeV2Adapter(state, fetcher) {
     state.disposed = true;
     await Promise.allSettled([...state.oauthAttempts.values()].map((attempt) => cancelOAuthAttempt(state, fetcher, attempt)));
-    clearProviderSnapshot(state);
+    (0, opencodeV2Providers_1.clearProviderSnapshot)(state);
 }
 function parseInternalPath(pathname) {
     return new URL(pathname, 'http://opencode.local');
@@ -1321,122 +761,10 @@ function parseBody(value) {
     if (!value?.trim())
         return {};
     try {
-        return readRecord(JSON.parse(value)) ?? {};
+        return (0, opencodeV2Utils_1.readRecord)(JSON.parse(value)) ?? {};
     }
     catch {
         throw new Error('OpenCode V2 request body must be valid JSON.');
     }
-}
-function readData(value) {
-    return readRecord(value)?.data;
-}
-function readNested(value, key) {
-    return readRecord(value)?.[key];
-}
-function readNestedRecord(value, key) {
-    return readRecord(readNested(value, key));
-}
-function readNestedString(value, key) {
-    return readString(value, key) || '';
-}
-function readRecord(value) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
-        ? value
-        : undefined;
-}
-function readArray(value) {
-    return Array.isArray(value) ? value : [];
-}
-function readRecords(value) {
-    const result = [];
-    for (const item of readArray(value)) {
-        const record = readRecord(item);
-        if (record)
-            result.push(record);
-    }
-    return result;
-}
-function readString(value, key) {
-    const record = readRecord(value);
-    return record && typeof record[key] === 'string' ? record[key] : '';
-}
-function readRequiredString(value, key) {
-    const result = readString(value, key);
-    if (!result) {
-        throw new Error(`OpenCode V2 response is missing ${key}.`);
-    }
-    return result;
-}
-function readFinite(value) {
-    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
-function isRecord(value) {
-    return readRecord(value) !== undefined;
-}
-function isNonEmptyString(value) {
-    return typeof value === 'string' && value.trim().length > 0;
-}
-function timestampToIso(value) {
-    if (typeof value === 'string') {
-        const parsed = Date.parse(value);
-        return Number.isFinite(parsed) ? new Date(parsed).toISOString() : value;
-    }
-    if (typeof value === 'number' && Number.isFinite(value)) {
-        return new Date(value).toISOString();
-    }
-    return new Date(0).toISOString();
-}
-function fileNameFromURI(uri) {
-    try {
-        const pathname = new URL(uri).pathname;
-        return decodeURIComponent(pathname.split('/').pop() ?? 'attachment');
-    }
-    catch {
-        return uri.split(/[\\/]/).pop() || 'attachment';
-    }
-}
-function guessMimeType(uri) {
-    const name = fileNameFromURI(uri).toLowerCase();
-    if (name.endsWith('.png'))
-        return 'image/png';
-    if (name.endsWith('.jpg') || name.endsWith('.jpeg'))
-        return 'image/jpeg';
-    if (name.endsWith('.gif'))
-        return 'image/gif';
-    if (name.endsWith('.webp'))
-        return 'image/webp';
-    return 'text/plain';
-}
-function contentToText(value) {
-    if (typeof value === 'string') {
-        return value;
-    }
-    const parts = readArray(value);
-    if (parts.length === 0) {
-        return undefined;
-    }
-    return parts
-        .map((part) => readString(part, 'text'))
-        .filter(Boolean)
-        .join('\n');
-}
-function structuredErrorMessage(value) {
-    if (typeof value === 'string' && value.trim()) {
-        return value.trim();
-    }
-    if (!isRecord(value)) {
-        return undefined;
-    }
-    const message = readString(value, 'message') || readString(value, 'type');
-    return message.trim() || undefined;
-}
-function delay(ms, signal) {
-    if (signal?.aborted)
-        return Promise.reject(oauthAbortError());
-    return new Promise((resolve, reject) => {
-        const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(oauthAbortError()); };
-        const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, ms);
-        signal?.addEventListener('abort', abort, { once: true });
-    });
 }
 //# sourceMappingURL=opencodeV2Adapter.js.map

@@ -3,11 +3,17 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const root = process.cwd();
+const source = [
+  readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/TranscriptMessageRow.tsx'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/TranscriptRunBlock.tsx'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/transcript/transcriptPresentation.ts'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/transcript/TranscriptContent.tsx'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/transcript/ActivityContent.tsx'), 'utf8')
+].join('\n');
 
 describe('transcript activity block', () => {
   it('groups consecutive reasoning, tool calls, and subtasks without moving later thinking above text', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
-
     expect(source).toContain("const renderItems = buildMessageRenderItems(visibleParts, messageIndex, isFinalResponse || contentMode !== 'all')");
     expect(source).toContain('if (visibleItems.length === 0) {');
     expect(source).toContain('function buildMessageRenderItems(parts: TranscriptPart[], messageIndex: number, markFinalAnswer: boolean): MessageRenderItem[]');
@@ -27,8 +33,6 @@ describe('transcript activity block', () => {
   });
 
   it('renders one run-level timer and keeps Queue messages ordered between process and final output', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
-
     expect(source).toContain('function MessageContent({');
     expect(source).toContain('const rendered = useMemo(() => buildTranscriptDisplayBlocks(messages), [messages])');
     expect(source).toContain('<TranscriptRunBlock');
@@ -74,8 +78,6 @@ describe('transcript activity block', () => {
   });
 
   it('renders grouped subtasks and tools inside activity without auto-expanding nested details', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
-
     expect(source).toContain("if (part.toolName === '__tool_group__') {");
     expect(source).toContain('onOpenSubtask={onOpenSubtask}');
     expect(source).toContain('defaultExpanded={false}');
@@ -85,7 +87,6 @@ describe('transcript activity block', () => {
   });
 
   it('keeps thinking collapsible and gives the active summary a Codex-style cadenced text shimmer', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
     const styles = readFileSync(join(root, 'webview-ui/src/styles.css'), 'utf8');
 
     expect(source).toContain('<details className="activity-thinking" open onToggle={onUserToggle}>');

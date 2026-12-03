@@ -94,6 +94,105 @@ describe('provider upstream models', () => {
     });
   });
 
+  it('reuses native V2 config credentials and masked provider headers without putting them in results', async () => {
+    const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencode-upstream-v2-'));
+    cleanup.push(home);
+    const configDir = path.join(home, '.config', 'opencode');
+    await fs.promises.mkdir(configDir, { recursive: true });
+    const config = {
+      providers: {
+        custom: {
+          package: '@opencode/ai/providers/anthropic',
+          settings: { baseURL: 'https://example.test/v1', apiKey: 'native-config-secret' },
+          headers: { 'x-tenant-token': 'native-header-secret' },
+          models: {}
+        }
+      }
+    };
+    await fs.promises.writeFile(path.join(configDir, 'opencode.json'), JSON.stringify(config), 'utf8');
+    const [draft] = providerConfigToDrafts(config, { configVersion: 'v2' });
+    let headers: Headers | undefined;
+    const result = await fetchProviderUpstreamModels('global', draft!, 'https://example.test/v1/models', {
+      homeDir: home,
+      env: {},
+      configVersion: 'v2',
+      fetchImpl: async (_input, init) => {
+        headers = new Headers(init?.headers);
+        return new Response(JSON.stringify({ data: ['model-a'] }));
+      }
+    });
+    expect(headers?.get('x-api-key')).toBe('native-config-secret');
+    expect(headers?.get('x-tenant-token')).toBe('native-header-secret');
+    expect(JSON.stringify(result)).not.toContain('secret');
+  });
+
+  it('reads active V2 credentials through the host resolver, never the legacy auth file', async () => {
+    const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencode-upstream-key-'));
+    cleanup.push(home);
+    const authDir = path.join(home, '.local', 'share', 'opencode');
+    await fs.promises.mkdir(authDir, { recursive: true });
+    await fs.promises.writeFile(path.join(authDir, 'auth.json'), JSON.stringify({ custom: { type: 'api', key: 'wrong-v1-key' } }));
+    const [draft] = providerConfigToDrafts({ providers: { custom: { settings: {}, models: {} } } }, {
+      configVersion: 'v2',
+      storedCredentialProviderIds: new Set(['custom'])
+    });
+    const resolved: string[] = [];
+    let headers: Headers | undefined;
+    await fetchProviderUpstreamModels('global', draft!, 'https://example.test/models', {
+      homeDir: home,
+      env: {},
+      configVersion: 'v2',
+      resolveStoredApiKey: async (providerId) => { resolved.push(providerId); return 'active-v2-key'; },
+      fetchImpl: async (_input, init) => {
+        headers = new Headers(init?.headers);
+        return new Response(JSON.stringify({ data: ['model-a'] }));
+      }
+    });
+    expect(resolved).toEqual(['custom']);
+    expect(headers?.get('authorization')).toBe('Bearer active-v2-key');
+    let requested = false;
+    await expect(fetchProviderUpstreamModels('global', draft!, 'https://example.test/models', {
+      homeDir: home,
+      env: {},
+      configVersion: 'v2',
+      resolveStoredApiKey: async () => undefined,
+      fetchImpl: async () => { requested = true; return new Response('{}'); }
+    })).rejects.toThrow('No active V2 API-key');
+    expect(requested).toBe(false);
+  });
+
+  it('does not send saved secrets to a changed upstream origin', async () => {
+    const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencode-upstream-origin-'));
+    cleanup.push(home);
+    const configDir = path.join(home, '.config', 'opencode');
+    await fs.promises.mkdir(configDir, { recursive: true });
+    const config = { providers: { custom: { settings: { baseURL: 'https://example.test/v1', apiKey: 'saved-key' }, models: {} } } };
+    await fs.promises.writeFile(path.join(configDir, 'opencode.json'), JSON.stringify(config));
+    const [draft] = providerConfigToDrafts(config);
+    let requested = false;
+    const options = { homeDir: home, env: {}, fetchImpl: async () => { requested = true; return new Response('{"data":["model-a"]}'); } };
+    await expect(fetchProviderUpstreamModels('global', draft!, 'https://other.test/models', options)).rejects.toThrow('configured provider origin');
+    expect(requested).toBe(false);
+    draft!.credential.value = 'explicit-new-key';
+    await fetchProviderUpstreamModels('global', draft!, 'https://other.test/models', options);
+    expect(requested).toBe(true);
+  });
+
+  it('resolves V2 environment credentials and native Google header names', async () => {
+    const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencode-upstream-env-'));
+    cleanup.push(home);
+    const [draft] = providerConfigToDrafts({ providers: { custom: { package: '@opencode/ai/providers/google', settings: { apiKey: '{env:MODEL_KEY}' }, models: {} } } });
+    let headers: Headers | undefined;
+    await fetchProviderUpstreamModels('global', draft!, 'https://example.test/models', {
+      homeDir: home,
+      env: { MODEL_KEY: 'environment-key' },
+      configVersion: 'v2',
+      fetchImpl: async (_input, init) => { headers = new Headers(init?.headers); return new Response('{"data":["model-a"]}'); }
+    });
+    expect(headers?.get('x-goog-api-key')).toBe('environment-key');
+    expect(headers?.has('authorization')).toBe(false);
+  });
+
   it('rejects credential-bearing URLs, redirects and oversized responses', async () => {
     const config = { provider: { custom: { options: {}, models: {} } } };
     const [draft] = providerConfigToDrafts(config);

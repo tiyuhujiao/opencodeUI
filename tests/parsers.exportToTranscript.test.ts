@@ -141,6 +141,50 @@ describe('exportToTranscript', () => {
     });
   });
 
+  it('restores detailed assistant usage and leaves missing fields unknown', () => {
+    const messages = [
+      {
+        info: {
+          id: 'msg_1',
+          role: 'assistant',
+          metadata: {
+            assistant: {
+              providerID: 'openai',
+              modelID: 'gpt-5',
+              cost: 0,
+              tokens: { input: 12, output: 3, reasoning: 1, cache: { read: 4, write: 0 } }
+            }
+          }
+        },
+        parts: []
+      },
+      { info: { id: 'msg_2', role: 'assistant', cost: 0.04 }, parts: [] },
+      { info: { id: 'msg_3', role: 'assistant', tokens: { output: 0 } }, parts: [] },
+      { info: { id: 'msg_4', role: 'assistant', cost: -1, tokens: { input: Number.NaN } }, parts: [] },
+      { info: { id: 'msg_user', role: 'user', cost: 1 }, parts: [] }
+    ];
+    const history = exportToTranscript({ info: {}, messages });
+    expect(liveMessagesToTranscript(messages)).toEqual(history);
+    expect(history.map((message) => message.messageUsage)).toEqual([
+      [{
+        messageId: 'msg_1',
+        model: 'openai/gpt-5',
+        inputTokens: 12,
+        outputTokens: 3,
+        reasoningTokens: 1,
+        cacheReadTokens: 4,
+        cacheWriteTokens: 0,
+        cost: 0
+      }],
+      [{ messageId: 'msg_2', cost: 0.04 }],
+      [{ messageId: 'msg_3', outputTokens: 0 }],
+      undefined,
+      undefined
+    ]);
+    expect(history[1]?.contextUsage).toBeUndefined();
+    expect(history[2]?.contextUsage).toBeUndefined();
+  });
+
   it('把实时 session message 接口转换为子任务 transcript', () => {
     expect(liveMessagesToTranscript([
       {

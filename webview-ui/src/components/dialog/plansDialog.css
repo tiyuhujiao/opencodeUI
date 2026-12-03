@@ -1,0 +1,333 @@
+.overlay.plans-dialog__overlay {
+  z-index: 130;
+}
+
+.dialog.plans-dialog {
+  top: 50%;
+  width: min(30rem, calc(100vw - 1.5rem));
+  max-height: min(40rem, calc(100vh - 1.5rem));
+  min-width: 0;
+  transform: translate(-50%, -50%);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.plans-dialog__header {
+  min-width: 0;
+}
+
+.plans-dialog__heading,
+.plans-dialog__headerActions,
+.plans-dialog__documentHeading {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.plans-dialog__heading > svg {
+  flex: 0 0 15px;
+  color: var(--ui-text-muted);
+}
+
+.plans-dialog__heading h2,
+.plans-dialog__documentHeading h3 {
+  min-width: 0;
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  font-weight: 600;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+
+.plans-dialog__headerActions,
+.plans-dialog .icon-button {
+  flex: 0 0 auto;
+}
+
+.plans-dialog .icon-button {
+  width: 1.8rem;
+  height: 1.8rem;
+}
+
+.plans-dialog__body {
+  min-height: 3rem;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 0.25rem 0.7rem 0.65rem;
+}
+
+.plans-dialog__list {
+  min-width: 0;
+}
+
+.plans-dialog__plan {
+  display: grid;
+  gap: 0.22rem;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-bottom: 1px solid var(--ui-border-subtle);
+  border-radius: 0;
+  padding: 0.65rem 0.15rem;
+  background: transparent;
+  color: var(--ui-text);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.plans-dialog__plan:hover:not(:disabled),
+.plans-dialog__plan:focus-visible {
+  background: var(--ui-button-hover-bg);
+}
+
+.plans-dialog__planTitle {
+  font-size: 0.8rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.plans-dialog__path {
+  margin: 0;
+  min-width: 0;
+  color: var(--ui-text-muted);
+  font-size: 0.7rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.plans-dialog__planMeta,
+.plans-dialog__lastRun {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.7rem;
+  color: var(--ui-text-muted);
+  font-size: 0.68rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.plans-dialog__save,
+.plans-dialog__review {
+  min-width: 0;
+  padding: 0.4rem 0;
+}
+
+.plans-dialog__document {
+  display: grid;
+  gap: 0.28rem;
+  min-width: 0;
+  padding: 0.1rem 0 0.55rem;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+
+.plans-dialog__documentHeading h3 {
+  flex: 1;
+  font-size: 0.81rem;
+}
+
+.plans-dialog__lastRun button {
+  min-width: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ui-accent);
+  padding: 0.15rem 0;
+  font: inherit;
+  cursor: pointer;
+}
+
+.plans-dialog__options {
+  display: grid;
+  gap: 0.5rem;
+  padding-top: 0.55rem;
+}
+
+.plans-dialog__field {
+  display: grid;
+  gap: 0.28rem;
+  min-width: 0;
+  color: var(--ui-text-muted);
+  font-size: 0.73rem;
+}
+
+.plans-dialog__field > span {
+  overflow-wrap: anywhere;
+}
+
+.plans-dialog__field input,
+.plans-dialog__field select {
+  width: 100%;
+  min-width: 0;
+  min-height: 1.9rem;
+  box-sizing: border-box;
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  background: var(--ui-input-bg, var(--ui-bg));
+  color: var(--ui-text);
+  padding: 0.3rem 0.42rem;
+  font: inherit;
+}
+
+.plans-dialog__sessionMode {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--ui-text-muted);
+  font-size: 0.73rem;
+}
+
+.plans-dialog__sessionMode legend {
+  padding: 0 0 0.3rem;
+}
+
+.plans-dialog__sessionMode > div {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.25rem;
+}
+
+.plans-dialog__sessionMode button {
+  min-width: 0;
+  min-height: 1.8rem;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ui-text-muted);
+  padding: 0.3rem;
+  font: inherit;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.plans-dialog__sessionMode button[aria-pressed="true"] {
+  background: var(--ui-button-hover-bg);
+  color: var(--ui-text);
+}
+
+.plans-dialog__preview {
+  min-width: 0;
+  margin-top: 0.55rem;
+  border-top: 1px solid var(--ui-border-subtle);
+  padding-top: 0.6rem;
+  font-size: 0.77rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.plans-dialog__preview h1,
+.plans-dialog__preview h2,
+.plans-dialog__preview h3 {
+  font-size: 0.83rem;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+
+.plans-dialog__preview pre {
+  max-width: 100%;
+}
+
+.plans-dialog__notice,
+.plans-dialog__empty,
+.plans-dialog__error,
+.plans-dialog__unsaved {
+  display: block;
+  margin: 0.45rem 0.1rem;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.plans-dialog__notice,
+.plans-dialog__empty {
+  color: var(--ui-text-muted);
+}
+
+.plans-dialog__error {
+  color: var(--ui-danger);
+}
+
+.plans-dialog__unsaved {
+  margin: 0;
+  color: var(--ui-warning-text);
+}
+
+.plans-dialog__footer {
+  display: grid;
+  gap: 0.55rem;
+  min-width: 0;
+  padding: 0.55rem 0.7rem;
+  border-top: 1px solid var(--ui-border-subtle);
+}
+
+.plans-dialog__footer:empty {
+  display: none;
+}
+
+.plans-dialog__approval {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.4rem;
+  min-width: 0;
+  color: var(--ui-text);
+  font-size: 0.73rem;
+  line-height: 1.4;
+}
+
+.plans-dialog__approval input {
+  flex: 0 0 auto;
+  margin: 0.15rem 0 0;
+  accent-color: var(--ui-accent);
+}
+
+.plans-dialog__approval span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.plans-dialog__actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.plans-dialog__command {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  width: 7.5rem;
+  max-width: 100%;
+  min-height: 1.95rem;
+  box-sizing: border-box;
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  background: var(--ui-button-bg);
+  color: var(--ui-text);
+  padding: 0.35rem 0.55rem;
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.plans-dialog button:disabled,
+.plans-dialog input:disabled,
+.plans-dialog select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.plans-dialog :is(button, input, select):focus-visible {
+  outline: 1px solid var(--ui-accent);
+  outline-offset: -1px;
+}
+
+.plans-dialog__spinner {
+  flex: 0 0 auto;
+  animation: codex-control-spin 0.85s linear infinite;
+}

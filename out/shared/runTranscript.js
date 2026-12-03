@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.preserveContextUsage = preserveContextUsage;
 exports.applyRunEventToTranscript = applyRunEventToTranscript;
+const messageUsage_1 = require("./messageUsage");
 const RUN_ERROR_PREFIX = "运行错误：";
 function preserveContextUsage(previous, incoming) {
     if (incoming.usedTokens === 0 && previous && previous.usedTokens > 0) {
@@ -26,6 +27,10 @@ function applyRunEventToTranscript(messages, event, assistantIndex) {
     if (event.type === "context.usage") {
         const previousUsage = findLatestContextUsage(messages, assistantIndex);
         nextTarget.contextUsage = preserveContextUsage(previousUsage, event.usage);
+        return next;
+    }
+    if (event.type === "message.usage") {
+        nextTarget.messageUsage = (0, messageUsage_1.mergeMessageUsage)(target.messageUsage, [event.usage]);
         return next;
     }
     if (event.type === "part") {

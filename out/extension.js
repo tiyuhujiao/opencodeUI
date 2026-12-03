@@ -43,6 +43,7 @@ const serveManager_1 = require("./bridge/serveManager");
 const diagnostics_1 = require("./diagnostics");
 const inlineDiff_1 = require("./inlineDiff");
 const SidebarProvider_1 = require("./webview/SidebarProvider");
+const editorContext_1 = require("./editorContext");
 const LAST_PORT_KEY_PREFIX = 'opencodeUI.serve.lastPort';
 function activate(context) {
     (0, diagnostics_1.initializeDiagnostics)(context);
@@ -90,7 +91,7 @@ function activate(context) {
             void vscode.window.showWarningMessage(`OpenCode serve 启动失败：${message}`);
         });
     }
-    context.subscriptions.push(sidebarProvider, vscode.window.registerWebviewViewProvider('opencodeUI.sidebar', sidebarProvider, {
+    context.subscriptions.push(sidebarProvider, ...(0, editorContext_1.registerEditorContextCommands)((draft) => sidebarProvider.composeEditorTask(draft)), vscode.window.registerWebviewViewProvider('opencodeUI.sidebar', sidebarProvider, {
         webviewOptions: {
             retainContextWhenHidden: true
         }

@@ -1,5 +1,8 @@
 src/**
 tests/**
+visual-tests/**
+test-results/**
+playwright.config.ts
 webview-ui/**
 .github/**
 docs/**

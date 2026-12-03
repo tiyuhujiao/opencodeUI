@@ -33,12 +33,13 @@ describe('opencode compatibility checks', () => {
   it('优先复用 serve health 版本并把 CLI 超时限制在诊断面板', () => {
     const provider = readFileSync(join(process.cwd(), 'src/webview/SidebarProvider.ts'), 'utf8');
     const app = readFileSync(join(process.cwd(), 'webview-ui/src/App.tsx'), 'utf8');
+    const selfcheck = readFileSync(join(process.cwd(), 'webview-ui/src/useSelfcheck.ts'), 'utf8');
 
     expect(provider).toContain('health.ok ? health.version : undefined');
     expect(provider).toContain('getCachedOpencodeCompatibility(binary)');
     expect(provider).toContain('OPENCODE_COMPATIBILITY_FAILURE_TTL_MS');
     expect(app).toContain('opencode: {selfcheck.opencode.state}');
-    expect(app).toContain("? { state: 'error', detail: opencode.warning, lastRequestId: rid }");
+    expect(selfcheck).toContain("? { state: 'error', detail: opencode.warning, lastRequestId: requestId }");
     expect(app).not.toContain('setRunStatus(message.payload.opencode.warning)');
   });
 });

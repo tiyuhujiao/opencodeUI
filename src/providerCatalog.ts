@@ -205,6 +205,21 @@ function normalizeModels(value: unknown): ProviderSettingsCatalogModel[] {
 function catalogModelToDraft(id: string, value: unknown): ProviderSettingsCatalogModel {
 	const model = asRecord(value) ?? {};
 	const capabilities = asRecord(model.capabilities) ?? {};
+	const native = model.modelID !== undefined || model.package !== undefined || model.canonical !== undefined ||
+		model.settings !== undefined || model.body !== undefined || model.compatibility !== undefined ||
+		Array.isArray(model.cost) || Array.isArray(model.variants) ||
+		capabilities.tools !== undefined || asRecord(capabilities.reasoning) !== undefined;
+	if (native) {
+		const released = asRecord(model.time)?.released;
+		const releasedDate = typeof released === "number" ? new Date(released) : undefined;
+		return modelConfigToDraft(id, {
+			...model,
+			...(model.releaseDate === undefined && model.release_date === undefined &&
+				releasedDate && Number.isFinite(releasedDate.getTime())
+				? { releaseDate: releasedDate.toISOString() }
+				: {}),
+		});
+	}
 	const api = asRecord(model.api);
 	const upstreamModelId = readString(api?.id) || (typeof model.api === "string" ? model.api : "");
 	const configShape = {

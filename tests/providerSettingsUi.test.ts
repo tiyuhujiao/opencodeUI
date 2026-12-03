@@ -21,7 +21,14 @@ import {
 
 const root = path.resolve(__dirname, '..');
 const appSource = fs.readFileSync(path.join(root, 'webview-ui', 'src', 'App.tsx'), 'utf8');
-const pageSource = fs.readFileSync(path.join(root, 'webview-ui', 'src', 'components', 'provider', 'ProviderSettingsPage.tsx'), 'utf8');
+const pageSource = [
+  fs.readFileSync(path.join(root, 'webview-ui', 'src', 'components', 'provider', 'ProviderSettingsPage.tsx'), 'utf8'),
+  fs.readFileSync(path.join(root, 'webview-ui', 'src', 'components', 'provider', 'ProviderSettingsEditors.tsx'), 'utf8'),
+  fs.readFileSync(path.join(root, 'webview-ui', 'src', 'components', 'provider', 'ProviderEditorFields.tsx'), 'utf8'),
+  fs.readFileSync(path.join(root, 'webview-ui', 'src', 'components', 'provider', 'ProviderQuickSetupEditor.tsx'), 'utf8'),
+  fs.readFileSync(path.join(root, 'webview-ui', 'src', 'components', 'provider', 'ProviderAdvancedEditor.tsx'), 'utf8'),
+  fs.readFileSync(path.join(root, 'webview-ui', 'src', 'components', 'provider', 'ProviderModelsEditor.tsx'), 'utf8')
+].join('\n');
 const connectSource = fs.readFileSync(path.join(root, 'webview-ui', 'src', 'components', 'provider', 'ProviderConnectDialog.tsx'), 'utf8');
 const pageCss = fs.readFileSync(path.join(root, 'webview-ui', 'src', 'components', 'provider', 'providerSettings.css'), 'utf8');
 

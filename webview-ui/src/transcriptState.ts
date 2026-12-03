@@ -1,4 +1,5 @@
 import type {
+  MessageUsage,
   SessionSummary,
   TranscriptMessage,
   TranscriptPartText
@@ -7,6 +8,7 @@ import {
   applyRunEventToTranscript,
   preserveContextUsage
 } from '../../src/shared/runTranscript'
+import { mergeMessageUsage } from '../../src/shared/messageUsage'
 
 export { applyRunEventToTranscript, preserveContextUsage }
 
@@ -48,6 +50,9 @@ export function compactTranscript(messages: TranscriptMessage[]): TranscriptMess
       if (message.contextUsage) {
         last.contextUsage = preserveContextUsage(last.contextUsage, message.contextUsage)
       }
+      if (message.messageUsage) {
+        last.messageUsage = mergeMessageUsage(last.messageUsage, message.messageUsage)
+      }
       if (message.finish) {
         last.finish = message.finish
       }
@@ -76,7 +81,8 @@ function cloneTranscriptMessage(message: TranscriptMessage): TranscriptMessage {
     ...(message.finish ? { finish: message.finish } : {}),
     role: message.role,
     parts: [...message.parts],
-    ...(message.contextUsage ? { contextUsage: message.contextUsage } : {})
+    ...(message.contextUsage ? { contextUsage: { ...message.contextUsage } } : {}),
+    ...(message.messageUsage ? { messageUsage: message.messageUsage.map((usage) => ({ ...usage })) } : {})
   }
 }
 
@@ -176,6 +182,51 @@ export function mergeLocalImageParts(local: TranscriptMessage[], exported: Trans
   }
 
   return merged
+}
+
+export function mergeLocalMessageUsage(
+  local: TranscriptMessage[],
+  exported: TranscriptMessage[]
+): TranscriptMessage[] {
+  const collected: MessageUsage[] = []
+  for (const message of local) {
+    if (message.role !== 'assistant') {
+      continue
+    }
+    for (const usage of message.messageUsage ?? []) {
+      collected.push(usage)
+    }
+  }
+  const localById = new Map(
+    mergeMessageUsage(undefined, collected).map((usage) => [usage.messageId, usage])
+  )
+
+  return exported.map((message) => {
+    const next = cloneTranscriptMessage(message)
+    if (message.role !== 'assistant') {
+      return next
+    }
+
+    const exportedUsage = mergeMessageUsage(undefined, message.messageUsage ?? [])
+    const ids = new Set(exportedUsage.map((usage) => usage.messageId))
+    const messageId = message.id?.trim()
+    if (messageId) {
+      ids.add(messageId)
+    }
+    const localUsage: MessageUsage[] = []
+    for (const id of ids) {
+      const usage = localById.get(id)
+      if (usage) {
+        localUsage.push(usage)
+      }
+    }
+    // Only surviving native IDs are eligible; exported values override the live snapshot.
+    const merged = mergeMessageUsage(localUsage, exportedUsage)
+    if (merged.length > 0) {
+      next.messageUsage = merged
+    }
+    return next
+  })
 }
 
 export function mergeLocalRunErrors(local: TranscriptMessage[], exported: TranscriptMessage[]): TranscriptMessage[] {

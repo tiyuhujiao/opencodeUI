@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createOpencodeV2AdapterState,
   formatServeErrorBody,
+  normalizeSessionMessages,
   requestOpencodeV2Json
 } from '../src/bridge/opencodeV2Adapter';
 
@@ -42,7 +43,139 @@ function call(
   );
 }
 
+function nativeProviderFetcher(snapshot: {
+  providers: unknown[];
+  integrations: unknown[];
+  models?: unknown[];
+  credentials?: unknown[];
+}) {
+  const requests: Array<{ path: string; method: string; body?: unknown; headers?: Record<string, string> }> = [];
+  const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    const method = init?.method ?? 'GET';
+    requests.push({
+      path, method,
+      ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) as unknown } : {}),
+      headers: init?.headers as Record<string, string> | undefined
+    });
+    if (path === '/api/provider') return json({ data: snapshot.providers });
+    if (path === '/api/model') return json({ data: snapshot.models ?? [] });
+    if (path === '/api/integration') return json({ data: snapshot.integrations });
+    if (path === '/api/credential' && method === 'GET') return json({ data: snapshot.credentials ?? [] });
+    if (path.endsWith('/connect/key') && method === 'POST') return json({});
+    if (path.endsWith('/connect/oauth') && method === 'POST') {
+      return json({ data: {
+        attemptID: 'attempt-owned', url: 'https://auth.test', mode: 'code', instructions: '',
+        time: { created: Date.now(), expires: Date.now() + 60_000 }
+      } });
+    }
+    if (path.endsWith('/connect/oauth/attempt-owned') && method === 'GET') {
+      return json({ data: { status: 'complete' } });
+    }
+    if (method === 'DELETE' || (path.endsWith('/complete') && method === 'POST')) {
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected ${method} ${path}`);
+  });
+  return { fetchMock, requests };
+}
+
 describe('OpenCode V2 adapter', () => {
+  it('retains native config source order without forwarding configuration or credential values', async () => {
+    const entries = [
+      {
+        type: 'document',
+        path: 'C:\\Users\\example\\.config\\opencode\\opencode.jsonc',
+        info: { providers: { demo: { settings: { apiKey: 'private-key' } } } }
+      },
+      {
+        type: 'directory',
+        path: '/workspace/.opencode',
+        content: 'private-content'
+      },
+      {
+        type: 'document',
+        path: '/workspace/.opencode/opencode.jsonc',
+        info: { agents: { build: { request: { headers: { Authorization: 'private-header' } } } } },
+        headers: { authorization: 'private-top-level-header' }
+      }
+    ];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      expect(new URL(String(input)).pathname).toBe('/api/config');
+      return json(entries);
+    });
+
+    const result = await call(fetchMock, '/config/sources');
+
+    expect(result).toEqual([
+      { type: 'document', path: 'C:\\Users\\example\\.config\\opencode\\opencode.jsonc' },
+      { type: 'directory', path: '/workspace/.opencode' },
+      { type: 'document', path: '/workspace/.opencode/opencode.jsonc' }
+    ]);
+    expect(JSON.stringify(result)).not.toContain('private-');
+    expect(entries[0]?.info).toEqual({
+      providers: { demo: { settings: { apiKey: 'private-key' } } }
+    });
+  });
+
+  it('filters malformed, inline, URI, and non-absolute config sources', async () => {
+    const fetchMock = vi.fn(async () => json([
+      null,
+      [],
+      'config',
+      { type: 'unknown', path: '/workspace/config.json' },
+      { type: 'document' },
+      { type: 'document', path: null },
+      { type: 'document', path: 42 },
+      { type: 'document', path: '' },
+      { type: 'document', path: '  ' },
+      { type: 'document', path: 'opencode.jsonc' },
+      { type: 'document', path: '~/opencode.jsonc' },
+      { type: 'document', path: 'C:opencode.jsonc' },
+      { type: 'directory', path: '\\opencode' },
+      { type: 'document', path: 'https://example.test/config.json' },
+      { type: 'document', path: 'file:///workspace/opencode.jsonc' },
+      { type: 'document', path: 'OPENCODE_CONFIG_CONTENT' },
+      { type: 'document', path: '/workspace/config\u0000.json' },
+      { type: 'directory', path: '\\\\server\\share\\opencode' },
+      { type: 'document', path: '/workspace/opencode.jsonc' }
+    ]));
+
+    await expect(call(fetchMock, '/config/sources')).resolves.toEqual([
+      { type: 'directory', path: '\\\\server\\share\\opencode' },
+      { type: 'document', path: '/workspace/opencode.jsonc' }
+    ]);
+    for (const value of [undefined, null, {}, { data: [] }]) {
+      const malformed = vi.fn(async () => json(value));
+      await expect(call(malformed, '/config/sources')).resolves.toEqual([]);
+    }
+  });
+
+  it('binds config source discovery to the explicit or default directory and preserves unscoped requests', async () => {
+    const requests: Array<{ path: string; directory?: string }> = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      requests.push({
+        path: url.pathname + url.search,
+        directory: (init?.headers as Record<string, string> | undefined)?.['x-opencode-directory']
+      });
+      return json([]);
+    });
+
+    await call(fetchMock, '/config/sources', { cwd: '/workspace/中文' });
+    await requestOpencodeV2Json(
+      createOpencodeV2AdapterState(), fetchMock as never, endpoint, '/config/sources',
+      undefined, '/default-workspace'
+    );
+    await call(fetchMock, '/config/sources', { includeCwd: false });
+
+    expect(requests).toEqual([
+      { path: '/api/config', directory: encodeURIComponent('/workspace/中文') },
+      { path: '/api/config', directory: encodeURIComponent('/default-workspace') },
+      { path: '/api/config', directory: undefined }
+    ]);
+  });
+
   it('binds a new session to the request directory through the V2 payload', async () => {
     const fetched: Array<{ url: string; init?: RequestInit }> = [];
     const fetchMock = vi.fn(
@@ -213,6 +346,59 @@ describe('OpenCode V2 adapter', () => {
         ])
       }
     ]);
+  });
+
+  it('preserves token-only and cost-only assistant messages without filling missing cost with zero', () => {
+    const result = normalizeSessionMessages([
+      { id: 'msg_tokens', type: 'assistant', tokens: { output: 0 }, content: [] },
+      { id: 'msg_cost', type: 'assistant', cost: 0, content: [] },
+      { id: 'msg_empty', type: 'assistant', tokens: {}, content: [] },
+      { id: 'msg_invalid', type: 'assistant', cost: -1, content: [] },
+      { id: 'msg_text', type: 'assistant', content: [{ type: 'text', text: 'Done' }] }
+    ], 'ses_1');
+    expect(result.map((message) => message.info.id)).toEqual([
+      'msg_tokens', 'msg_cost', 'msg_text'
+    ]);
+    expect(result[0]?.info.tokens).toEqual({ output: 0 });
+    expect(result[0]?.info).not.toHaveProperty('cost');
+    expect(result[1]?.info.cost).toBe(0);
+    expect(result[1]?.info).not.toHaveProperty('tokens');
+    expect(result[2]?.info).not.toHaveProperty('cost');
+    expect(result[2]?.info).not.toHaveProperty('tokens');
+  });
+
+  it('preserves synthetic text and non-object errors for reviewed-source validation', () => {
+    const result = normalizeSessionMessages([
+      {
+        id: 'msg_synthetic',
+        type: 'assistant',
+        finish: 'stop',
+        content: [
+          { type: 'text', text: 'Visible response.' },
+          { type: 'text', text: 'Injected context.', synthetic: true }
+        ]
+      },
+      {
+        id: 'msg_failed',
+        type: 'assistant',
+        finish: 'stop',
+        error: 'Provider failed.',
+        content: [{ type: 'text', text: 'Partial response.' }]
+      },
+      { id: 'msg_idle', type: 'idle', outcome: 'failed', error: 'Turn failed.', time: { created: 100 } }
+    ], 'ses_1');
+    expect(result[0]?.parts).toEqual([
+      expect.objectContaining({ type: 'text', text: 'Visible response.' }),
+      expect.objectContaining({ type: 'text', text: 'Injected context.', synthetic: true })
+    ]);
+    expect(result[0]?.parts[0]).not.toHaveProperty('synthetic');
+    expect(result[1]?.info.error).toBe('Turn failed.');
+    expect(result[1]?.info.finish).toBe('failed');
+    const failed = normalizeSessionMessages([{
+      id: 'msg_failed', type: 'assistant', finish: 'stop', error: 'Provider failed.',
+      content: [{ type: 'text', text: 'Partial response.' }]
+    }], 'ses_1');
+    expect(failed[0]?.info.error).toBe('Provider failed.');
   });
 
   it('switches agent and model before admitting prompt input', async () => {
@@ -511,9 +697,9 @@ describe('OpenCode V2 adapter', () => {
           name: 'OpenAI',
           models: {
             'gpt-5': expect.objectContaining({
-              variants: {
-                high: { reasoningEffort: 'high' }
-              }
+              variants: [
+                { id: 'high', settings: { reasoningEffort: 'high' } }
+              ]
             })
           }
         }
@@ -634,6 +820,208 @@ describe('OpenCode V2 adapter', () => {
       unknown
     >;
     expect(Object.keys(auth)).toEqual(['openai']);
+  });
+
+  describe.each(['catalog-first', 'owner-first'])('精确 integration ownership（%s）', (order) => {
+    it.each([
+      { integrationID: 'acme', owner: 'acme' },
+      { integrationID: 'acme-auth', owner: 'acme-auth' },
+      { integrationID: undefined, owner: 'acme' }
+    ])('所有状态与 key/OAuth 操作仅归属 $owner（integrationID=$integrationID）', async ({ integrationID, owner }) => {
+      const integrations = ['openai', 'acme', 'acme-auth'].map((id) => ({
+        id,
+        methods: [{ type: 'key' }, { type: 'oauth', id: `${id}-oauth`, label: `${id} login` }],
+        connections: [{ type: 'credential', id: `cred-${id}`, method: id === 'openai' ? 'oauth' : 'key' }]
+      }));
+      if (order === 'owner-first') integrations.reverse();
+      const { fetchMock, requests } = nativeProviderFetcher({
+        providers: [
+          { id: 'openai', name: 'OpenAI', integrationID: 'openai' },
+          { id: 'acme', name: 'Acme', canonical: 'openai', ...(integrationID ? { integrationID } : {}) }
+        ],
+        integrations
+      });
+      const state = createOpencodeV2AdapterState();
+      const request = (path: string, method = 'GET', body?: unknown) => requestOpencodeV2Json(
+        state, fetchMock as never, endpoint, path,
+        { method, ...(body ? { body: JSON.stringify(body) } : {}), cwd: '/workspace' }, '/workspace'
+      );
+
+      await expect(request('/provider')).resolves.toMatchObject({ connected: ['openai', 'acme'] });
+      await expect(request('/auth')).resolves.toEqual([
+        { id: 'openai', label: 'OpenAI', type: 'oauth' },
+        { id: 'acme', label: 'Acme', type: 'api' }
+      ]);
+      const auth = await request('/provider/auth') as Record<string, unknown>;
+      if (integrationID) {
+        expect(auth.acme).toEqual([
+          expect.objectContaining({ type: 'api' }),
+          expect.objectContaining({ type: 'oauth', label: `${owner} login` })
+        ]);
+      } else {
+        expect(auth).not.toHaveProperty('acme');
+      }
+      await request('/auth/acme', 'PUT', { key: 'acme-key' });
+      await request('/auth/acme', 'DELETE');
+      await request('/provider/acme/oauth/authorize', 'POST', { method: 1 });
+      await request('/provider/acme/oauth/callback', 'POST', { method: 1, attemptID: 'attempt-owned', code: 'code' });
+      await request('/provider/acme/oauth/authorize', 'POST', { method: 1 });
+      await request('/provider/acme/oauth/cancel', 'POST', { method: 1, attemptID: 'attempt-owned' });
+
+      const writes = requests.filter((entry) => entry.method !== 'GET');
+      expect(writes.map((entry) => [entry.method, entry.path])).toEqual([
+        ['POST', `/api/integration/${owner}/connect/key`],
+        ['DELETE', `/api/credential/cred-${owner}`],
+        ['POST', `/api/integration/${owner}/connect/oauth`],
+        ['POST', `/api/integration/${owner}/connect/oauth/attempt-owned/complete`],
+        ['POST', `/api/integration/${owner}/connect/oauth`],
+        ['DELETE', `/api/integration/${owner}/connect/oauth/attempt-owned`]
+      ]);
+      expect(writes[0]?.body).toEqual({ key: 'acme-key', label: 'API key' });
+      expect(writes[2]?.body).toEqual({ methodID: `${owner}-oauth`, answer: {} });
+    });
+
+    it('不会以 canonical 连接冒充未连接的自定义 provider', async () => {
+      const integrations = [
+        { id: 'openai', methods: [{ type: 'key' }], connections: [{ type: 'credential', id: 'cred-openai', method: 'key' }] },
+        { id: 'acme', methods: [{ type: 'key' }], connections: [] }
+      ];
+      if (order === 'owner-first') integrations.reverse();
+      const { fetchMock } = nativeProviderFetcher({
+        providers: [
+          { id: 'openai', name: 'OpenAI', integrationID: 'openai' },
+          { id: 'acme', name: 'Acme', canonical: 'openai' }
+        ], integrations
+      });
+      await expect(call(fetchMock, '/provider')).resolves.toMatchObject({ connected: ['openai'] });
+      await expect(call(fetchMock, '/auth')).resolves.toEqual([{ id: 'openai', label: 'OpenAI', type: 'api' }]);
+    });
+  });
+
+  it.each(['missing', undefined])('缺少 integration 时不回退 canonical 或其他 provider（%s）', async (integrationID) => {
+    const { fetchMock, requests } = nativeProviderFetcher({
+      providers: [
+        { id: 'openai', name: 'OpenAI', integrationID: 'openai' },
+        { id: 'acme', name: 'Acme', canonical: 'openai', ...(integrationID ? { integrationID } : {}) }
+      ],
+      integrations: [
+        { id: 'openai', methods: [{ type: 'key' }, { type: 'oauth', id: 'openai-oauth' }],
+          connections: [{ type: 'credential', id: 'cred-openai', method: 'key' }] },
+        ...(integrationID ? [{ id: 'acme', methods: [{ type: 'key' }], connections: [{ type: 'credential', id: 'cred-acme' }] }] : [])
+      ],
+      credentials: [{ integrationID: 'openai', active: true, value: { type: 'key', key: 'foreign-key' } }]
+    });
+    await expect(call(fetchMock, '/provider')).resolves.toMatchObject({ connected: ['openai'] });
+    await expect(call(fetchMock, '/auth')).resolves.toEqual([{ id: 'openai', label: 'OpenAI', type: 'api' }]);
+    expect(await call(fetchMock, '/provider/auth')).not.toHaveProperty('acme');
+    await expect(call(fetchMock, '/auth/acme/key')).resolves.toEqual({});
+    await expect(call(fetchMock, '/auth/acme', { method: 'PUT', body: JSON.stringify({ key: 'new-key' }) })).rejects.toThrow('was not found');
+    await expect(call(fetchMock, '/auth/acme', { method: 'DELETE' })).resolves.toBeUndefined();
+    await expect(call(fetchMock, '/provider/acme/oauth/authorize', { method: 'POST', body: JSON.stringify({ method: 1 }) })).rejects.toThrow('was not found');
+    expect(requests.every((entry) => entry.method === 'GET')).toBe(true);
+    expect(requests.some((entry) => entry.path === '/api/credential')).toBe(false);
+  });
+
+  it('保留完整 native 模型元数据、全部 cost tiers 和原生 variants，不改写输入', async () => {
+    const model = {
+      id: 'alias', modelID: 'upstream-model', providerID: 'acme', canonical: 'openai', name: 'Native alias',
+      package: 'aisdk:@ai-sdk/openai-compatible', settings: { reasoningEffort: 'medium', custom: { nested: [1, 2] } },
+      headers: { 'X-Model': 'native' }, body: { service_tier: 'priority', custom: { enabled: true } },
+      capabilities: { tools: true, input: ['text', 'image'], output: ['text'], temperature: false,
+        reasoning: { supported: true, effort: ['low', 'high'], budget: { min: 100 }, toggle: true }, unknown: { keep: true } },
+      compatibility: { reasoningField: 'reasoning_content', maxTokensField: 'max_completion_tokens', custom: true },
+      variants: [
+        { id: 'high', settings: { reasoningEffort: 'high', unknown: 1 }, body: { service_tier: 'default' }, headers: { 'X-Variant': 'high' }, metadata: { keep: [3] } },
+        { id: 'fast', settings: { temperature: 0 }, body: { speed: 'fast' } }
+      ],
+      cost: [
+        { input: 1, output: 2, cache: { read: 0, write: 0.1 }, extra: 'base' },
+        { tier: { type: 'context', size: 100_000 }, input: 3, output: 4, cache: { read: 1, write: 2 } },
+        { tier: { type: 'context', size: 300_000 }, input: 5, output: 6, cache: { read: 3, write: 4 } }
+      ],
+      time: { released: 1, custom: 2 }, limit: { context: 400_000, input: 350_000, output: 50_000, extra: 1 },
+      status: 'active', enabled: true, metadata: { keep: { all: true } }
+    };
+    const before = JSON.stringify(model);
+    const { fetchMock } = nativeProviderFetcher({
+      providers: [{ id: 'acme', package: 'native-provider', settings: { apiKey: 'provider-secret' }, metadata: { token: 'metadata-secret' } }],
+      integrations: [], models: [model]
+    });
+    const payload = await call(fetchMock, '/provider') as { all: Array<{ models: Record<string, unknown> }> };
+    expect(payload.all[0]?.models.alias).toEqual(model);
+    expect(JSON.stringify(payload)).not.toContain('provider-secret');
+    expect(JSON.stringify(payload)).not.toContain('metadata-secret');
+    expect(JSON.stringify(model)).toBe(before);
+  });
+
+  it('模型列表尊重明确的 reasoning.supported 并保留旧版兼容推断', async () => {
+    const { fetchMock } = nativeProviderFetcher({ providers: [], integrations: [], models: [
+      { id: 'native', providerID: 'acme', capabilities: { reasoning: { supported: true } }, variants: [] },
+      { id: 'disabled', providerID: 'acme', capabilities: { reasoning: { supported: false } }, variants: [{ id: 'fast' }], compatibility: { reasoningField: 'reasoning' } },
+      { id: 'legacy', providerID: 'acme', variants: [{ id: 'high' }] }
+    ] });
+    await expect(call(fetchMock, '/model')).resolves.toEqual([
+      expect.objectContaining({ name: 'acme/native', supportsThinking: true, variants: [] }),
+      expect.objectContaining({ name: 'acme/disabled', supportsThinking: false, variants: ['fast'] }),
+      expect.objectContaining({ name: 'acme/legacy', supportsThinking: true, variants: ['high'] })
+    ]);
+  });
+
+  it('仅在内部 key route 读取精确 owner 的 active API-key，保留 Basic Auth 和工作区绑定且不缓存 key', async () => {
+    const snapshot = {
+      providers: [{ id: 'acme alias', canonical: 'openai', integrationID: 'acme-owned' }],
+      integrations: [{ id: 'openai' }, { id: 'acme alias' }, { id: 'acme-owned' }],
+      credentials: [
+        { id: 'foreign', integrationID: 'openai', active: true, value: { type: 'key', key: 'foreign-secret' } },
+        { id: 'same-id', integrationID: 'acme alias', active: true, value: { type: 'key', key: 'wrong-id-secret' } },
+        { id: 'inactive', integrationID: 'acme-owned', active: false, value: { type: 'key', key: 'inactive-secret' } },
+        { id: 'active', integrationID: 'acme-owned', active: true, value: { type: 'key', key: 'owned-secret' } }
+      ]
+    };
+    const { fetchMock, requests } = nativeProviderFetcher(snapshot);
+    const state = createOpencodeV2AdapterState();
+    const requestKey = () => requestOpencodeV2Json(state, fetchMock as never, endpoint, '/auth/acme%20alias/key',
+      { includeCwd: false, cwd: '/workspace/中文' }, '/default-workspace');
+    await expect(requestKey()).resolves.toEqual({ key: 'owned-secret' });
+    snapshot.credentials[3]!.value.key = 'rotated-secret';
+    await expect(requestKey()).resolves.toEqual({ key: 'rotated-secret' });
+    expect(requests.filter((entry) => entry.path === '/api/credential')).toHaveLength(2);
+    expect(JSON.stringify([...state.providerCache.values()])).not.toContain('-secret');
+    for (const entry of requests) {
+      expect(entry.headers).toMatchObject({
+        authorization: `Basic ${Buffer.from('opencode:secret').toString('base64')}`,
+        'x-opencode-directory': encodeURIComponent('/workspace/中文')
+      });
+    }
+    const cached = [...state.providerCache.values()];
+    for (const entry of cached) expect(JSON.stringify(await entry.promise)).not.toContain('-secret');
+  });
+
+  it.each([
+    { title: 'OAuth', active: [{ value: { type: 'oauth', access: 'private-access', refresh: 'private-refresh', key: 'fake-key' } }] },
+    { title: 'external', active: [{ value: { type: 'external', metadata: { key: 'external-secret' } } }] },
+    { title: 'no active', active: [{ active: false, value: { type: 'key', key: 'inactive-secret' } }] },
+    { title: 'missing active', active: [{ active: undefined, value: { type: 'key', key: 'unselected-secret' } }] },
+    { title: 'key conflict', active: [{ value: { type: 'key', key: 'one' } }, { value: { type: 'key', key: 'two' } }] },
+    { title: 'mixed conflict', active: [{ value: { type: 'key', key: 'one' } }, { value: { type: 'oauth', access: 'private-access' } }] },
+    { title: 'empty key', active: [{ value: { type: 'key', key: '' } }] },
+    { title: 'missing key', active: [{ value: { type: 'key' } }] }
+  ])('内部 key route 不泄露 $title 凭据或其他 provider 的 key', async ({ active }) => {
+    const { fetchMock } = nativeProviderFetcher({
+      providers: [{ id: 'acme', canonical: 'openai' }], integrations: [{ id: 'openai' }, { id: 'acme' }],
+      credentials: [
+        { integrationID: 'openai', active: true, value: { type: 'key', key: 'foreign-secret' } },
+        ...active.map((entry) => ({ integrationID: 'acme', active: true, ...entry }))
+      ]
+    });
+    await expect(call(fetchMock, '/auth/acme/key')).resolves.toEqual({});
+  });
+
+  it('内部 key route 在省略 options 时使用默认目录', async () => {
+    const { fetchMock, requests } = nativeProviderFetcher({ providers: [{ id: 'acme' }], integrations: [{ id: 'acme' }] });
+    await expect(requestOpencodeV2Json(createOpencodeV2AdapterState(), fetchMock as never, endpoint,
+      '/auth/acme/key', undefined, '/default-workspace')).resolves.toEqual({});
+    for (const entry of requests) expect(entry.headers?.['x-opencode-directory']).toBe(encodeURIComponent('/default-workspace'));
   });
 
   it('keeps the provider location when includeCwd is false', async () => {

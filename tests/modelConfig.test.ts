@@ -16,6 +16,24 @@ describe('model config metadata', () => {
     });
   });
 
+  it('不暴露 V1 disabled:true 变体，且保留其余变体顺序', () => {
+    expect(extractModelDefinitionMetadata({
+      variants: {
+        high: { reasoningEffort: 'high', disabled: true },
+        low: { reasoningEffort: 'low', disabled: false },
+        medium: { disabled: 'true' },
+        max: {}
+      }
+    })).toEqual({ variants: ['low', 'medium', 'max'] });
+    expect(extractModelDefinitionMetadata({
+      variants: [
+        { id: 'hidden', disabled: true },
+        { id: 'visible', disabled: false },
+        'legacy'
+      ]
+    })).toEqual({ variants: ['visible', 'legacy'] });
+  });
+
   it('按 provider/model 全名提取配置并过滤空白或重复 variant', () => {
     const models = extractConfiguredModelMetadata({
       provider: {

@@ -6,7 +6,10 @@ const root = process.cwd()
 
 describe('webview theme toggle', () => {
   it('默认使用白色主题，并将用户选择持久化到 webview 本地存储', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/App.tsx'), 'utf8')
+    const source = [
+      readFileSync(join(root, 'webview-ui/src/App.tsx'), 'utf8'),
+      readFileSync(join(root, 'webview-ui/src/appPresentation.tsx'), 'utf8')
+    ].join('\n')
 
     expect(source).toContain("type ThemeMode = 'light' | 'dark'")
     expect(source).toContain("const THEME_STORAGE_KEY = 'opencode-ui.theme'")

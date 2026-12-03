@@ -2,17 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowUp,
-  Check,
+  ClipboardList,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ChevronUp,
   History,
   Languages,
-  ListOrdered,
   Moon,
-  Paperclip,
-  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -20,7 +15,6 @@ import {
   ShieldCheck,
   Square,
   Sun,
-  Trash2,
   X
 } from 'lucide-react'
 import {
@@ -30,14 +24,25 @@ import {
   readPersistedSessionId
 } from './vscodeApi'
 import { Transcript } from './components/Transcript'
+import { QueuePanel } from './components/QueuePanel'
+import { TodoPanel } from './components/TodoPanel'
+import { appendEditorDraft, persistEditorDraft, readEditorDraft } from './editorDraft'
 import { ModelDialog } from './components/dialog/ModelDialog'
 import { SessionDialog } from './components/dialog/SessionDialog'
 import { TimelineDialog } from './components/dialog/TimelineDialog'
 import { ResourceDialog, type ResourceDialogKind } from './components/dialog/ResourceDialog'
 import { ExportDialog, type SessionExportOptions } from './components/dialog/ExportDialog'
+import { UsageDialog } from './components/dialog/UsageDialog'
+import { PlansDialog } from './components/dialog/PlansDialog'
+import { usePlans } from './usePlans'
+import { useSessionSearch } from './useSessionSearch'
+import { useSelfcheck } from './useSelfcheck'
+import type { PlanSourceTarget } from './planState'
+import { getLatestContextUsage, getLatestTurnMessages, summarizeUsage } from './usageSummary'
 import { ProviderSettingsPage } from './components/provider/ProviderSettingsPage'
 import { V2QuestionBanner } from './components/V2QuestionBanner'
-import type { V2FormAnswer, V2FormInfo } from '../../src/shared/opencodeV2Form'
+import { QuestionBanner, type PendingQuestionState } from './components/QuestionBanner'
+import type { V2FormAnswer } from '../../src/shared/opencodeV2Form'
 import { resolveSessionSelectionAfterList } from './sessionSelection'
 import {
   applyRunEventToTranscript,
@@ -47,6 +52,7 @@ import {
   isExportAtLeastAsComplete,
   isTransientServeError,
   mergeLocalImageParts,
+  mergeLocalMessageUsage,
   mergeLocalRunErrors,
   preserveProtectedSessionSummary,
   summarizePendingSessionTitle,
@@ -64,14 +70,10 @@ import {
   type ComposerCommandSummary,
   type ComposerMcpServerSummary,
   type ComposerSkillSummary,
-  type ContextUsage,
-  type HostKind,
   type InlineDiffFileSummary,
   type ModelSummary,
   type ProviderSummary,
   type QueuedPromptSummary,
-  type QuestionInfo,
-  type RunStreamEvent,
   type SessionSummary,
   type SessionSearchHit,
   type SessionTimelineItem,
@@ -81,30 +83,22 @@ import {
 } from '../../src/shared/protocol'
 import { findTranscriptMatches, type TranscriptSearchMatch, type TranscriptSearchOptions } from '../../src/shared/search'
 import {
-  getAgentLabel,
   getDefaultAgentName,
   getSelectableAgents,
-  getVisibleAgentOptions,
   isSelectableAgentSelection
 } from './agentOptions'
 import { summarizeEditedFiles, type EditedFileSummary } from './editedFiles'
-import {
-  countCompletedTodos,
-  extractLatestTodosFromTranscript,
-  normalizeTodoStatus,
-  todoStatusLabel,
-  type TodoItem
-} from './todos'
+import { extractLatestTodosFromTranscript } from './todos'
 import {
   findThinkingOption,
   getThinkingOptionsForModel,
+  getThinkingSelectionValue,
   THINKING_OFF_VALUE,
   toThinkingSelection
 } from './thinkingOptions'
 import { readThinkingPreferences, writeThinkingPreferences } from './thinkingPreferences'
 import { useI18n } from './i18n'
 import { isComposerCommandInvocation, resolveComposerCommandInvocation } from './composerCommands'
-import { getQuestionIndexAfterOption, getQuestionPage } from './questionPaging'
 import {
   appendWorkspaceMentions,
   getWorkspaceMentionState,
@@ -113,809 +107,35 @@ import {
   mergeWorkspaceResources
 } from './workspaceMentions'
 
-type ThemeMode = 'light' | 'dark'
-type PastedImageState = { fileName: string; bytesBase64: string; previewUrl: string; mimeType: string }
-type QueuedDraftRecovery = {
-  message: string
-  pastedImage: PastedImageState | null
-  pastedImageFilePath: string | null
-  workspaceAttachments: WorkspaceResourceSummary[]
-}
-
-const THEME_STORAGE_KEY = 'opencode-ui.theme'
-
-function readInitialTheme(): ThemeMode {
-  try {
-    const stored = window.localStorage.getItem(THEME_STORAGE_KEY)
-    return stored === 'dark' ? 'dark' : 'light'
-  } catch {
-    return 'light'
-  }
-}
-
-function ContextUsageIndicator({ usage, contextWindow }: { usage: ContextUsage; contextWindow: number }) {
-  const { t } = useI18n()
-  const percent = Math.max(0, Math.min(100, (usage.usedTokens / contextWindow) * 100))
-  const roundedPercent = Math.round(percent)
-  const remainingPercent = Math.max(0, 100 - roundedPercent)
-  const status = roundedPercent >= 50
-    ? t('{percent}% full', { percent: roundedPercent })
-    : t('{percent}% used ({remaining}% left)', { percent: roundedPercent, remaining: remainingPercent })
-  const label = t('Context usage: {percent}%', { percent: roundedPercent })
-
-  return (
-    <button className="context-usage" type="button" aria-label={label}>
-      <svg className="context-usage__donut" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-        <circle className="context-usage__track" cx="6" cy="6" r="5" pathLength="100" />
-        <circle
-          className="context-usage__value"
-          cx="6"
-          cy="6"
-          r="5"
-          pathLength="100"
-          strokeDasharray="100"
-          strokeDashoffset={100 - percent}
-        />
-      </svg>
-      <span className="context-usage__tooltip" role="tooltip">
-        <span>{t('Context window')}:</span>
-        <strong>{status}</strong>
-        <span>{t('{used} / {total} tokens used', {
-          used: formatTokenCount(usage.usedTokens),
-          total: formatTokenCount(contextWindow)
-        })}</span>
-      </span>
-    </button>
-  )
-}
-
-function formatTokenCount(value: number): string {
-  if (value < 1000) {
-    return String(Math.round(value))
-  }
-  const thousands = value / 1000
-  return `${Number.isInteger(thousands) ? thousands.toFixed(0) : thousands.toFixed(1)}k`
-}
-
-export type UiRunEvent = RunStreamEvent
-
-type DisplayEditedFile = EditedFileSummary & {
-  fileId?: string
-  revision?: number
-  hunks?: number
-  status?: InlineDiffFileSummary['status']
-  reason?: string
-}
-
-type DebugEntry = {
-  at: string
-  kind: 'tx' | 'rx'
-  type: string
-  requestId?: string
-  ok?: boolean
-  detail?: string
-}
-
-type SelfcheckState = {
-  state: 'idle' | 'pending' | 'ok' | 'error' | 'timeout'
-  detail?: string
-  lastRequestId?: string
-}
-
-type SelfcheckSnapshot = {
-  opencode: SelfcheckState
-  health: SelfcheckState
-  sessions: SelfcheckState
-  models: SelfcheckState
-  agents: SelfcheckState
-}
-
-type DiagnosticsState = 'idle' | 'pending' | 'ok' | 'error'
-
-type PendingRunCompletion = {
-  type: 'done' | 'stopped' | 'error'
-  sessionId: string | null
-  completedAt?: number
-}
-
-type PendingQuestionState = {
-  questionId: string
-  questions: QuestionInfo[]
-  form?: V2FormInfo
-}
-
-type SessionListRequestMeta = {
-  background: boolean
-}
-
-type ExportRequestMeta = {
-  sessionId: string
-  background: boolean
-}
-
-type ActiveSubtask = {
-  sessionId: string
-  title: string
-}
-
-type SearchTarget = {
-  sessionId: string
-  query: string
-  messageIndex: number
-  messageId?: string
-  messageOccurrence: number
-}
-
-function formatHostLabel(hostKind: HostKind, remoteName?: string): string {
-  if (hostKind === 'local-windows') {
-    return 'Windows'
-  }
-
-  if (hostKind === 'local-linux') {
-    return 'Linux'
-  }
-
-  if (hostKind === 'local-macos') {
-    return 'macOS'
-  }
-
-  if (hostKind === 'wsl') {
-    return 'WSL'
-  }
-
-  if (hostKind === 'remote-ssh-linux') {
-    return 'Remote-SSH Linux'
-  }
-
-  if (hostKind === 'remote-linux') {
-    return remoteName ? `Remote Linux (${remoteName})` : 'Remote Linux'
-  }
-
-  if (hostKind === 'remote-ssh-macos') {
-    return 'Remote-SSH macOS'
-  }
-
-  if (hostKind === 'remote-macos') {
-    return remoteName ? `Remote macOS (${remoteName})` : 'Remote macOS'
-  }
-
-  return remoteName ?? 'Unsupported'
-}
-
-function hasBlockingExportRequests(requests: Map<string, ExportRequestMeta>): boolean {
-  for (const request of requests.values()) {
-    if (!request.background) {
-      return true
-    }
-  }
-  return false
-}
-
-function hasBlockingSessionListRequests(requests: Map<string, SessionListRequestMeta>): boolean {
-  for (const request of requests.values()) {
-    if (!request.background) {
-      return true
-    }
-  }
-  return false
-}
-
-function getDiagnosticsState(selfcheck: SelfcheckSnapshot): DiagnosticsState {
-  const states = Object.values(selfcheck).map((entry) => entry.state)
-  if (states.includes('error')) {
-    return 'error'
-  }
-  if (states.includes('pending') || states.includes('timeout')) {
-    return 'pending'
-  }
-  if (states.every((state) => state === 'ok')) {
-    return 'ok'
-  }
-  return 'idle'
-}
-
-function getDiagnosticsLabel(state: DiagnosticsState): string {
-  if (state === 'error') {
-    return 'Diagnostics: attention needed'
-  }
-  if (state === 'pending') {
-    return 'Diagnostics: checking'
-  }
-  if (state === 'ok') {
-    return 'Diagnostics: all checks passed'
-  }
-  return 'Diagnostics'
-}
-
-function getRunActivity(status: string): { kind: 'running' | 'completed' | 'stopped' | 'failed'; label: string } | null {
-  if (status === 'Running…') {
-    return { kind: 'running', label: 'Running' }
-  }
-
-  if (status === 'Completed') {
-    return { kind: 'completed', label: 'Completed' }
-  }
-
-  if (status === 'Stopped') {
-    return { kind: 'stopped', label: 'Stopped' }
-  }
-
-  if (status === 'Failed') {
-    return { kind: 'failed', label: 'Failed' }
-  }
-
-  return null
-}
-
-function RunActivityIndicator({ status }: { status: string | null }) {
-  const { t } = useI18n()
-  const activity = status ? getRunActivity(status) : null
-  return (
-    <span className={`run-activity-slot${activity ? '' : ' is-empty'}`} aria-hidden={activity ? undefined : 'true'}>
-      {activity ? (
-        <output className={`run-indicator run-indicator--${activity.kind}`} aria-label={t(activity.label)}>
-          <span className="run-indicator__icon" aria-hidden="true" />
-        </output>
-      ) : null}
-    </span>
-  )
-}
-
-function RunStatusDetails({
-  status,
-  files,
-  reviewActiveRun,
-  resolvingFileIds,
-  onOpenFile,
-  onResolveFile,
-  onDismissFile
-}: {
-  status: string | null
-  files: DisplayEditedFile[]
-  reviewActiveRun: boolean
-  resolvingFileIds: Set<string>
-  onOpenFile: (file: DisplayEditedFile) => void
-  onResolveFile: (file: DisplayEditedFile, decision: 'accept' | 'reject') => void
-  onDismissFile: (fileId: string) => void
-}) {
-  const message = status && !getRunActivity(status) ? status : null
-  if (!message && files.length === 0) {
-    return null
-  }
-
-  return (
-    <div className="run-status-row">
-      {message ? <p className="status-line status-line--message">{message}</p> : null}
-      <EditedFilesSummary
-        files={files}
-        reviewActiveRun={reviewActiveRun}
-        resolvingFileIds={resolvingFileIds}
-        onOpenFile={onOpenFile}
-        onResolveFile={onResolveFile}
-        onDismissFile={onDismissFile}
-      />
-    </div>
-  )
-}
-
-function EditedFilesSummary({
-  files,
-  reviewActiveRun,
-  resolvingFileIds,
-  onOpenFile,
-  onResolveFile,
-  onDismissFile
-}: {
-  files: DisplayEditedFile[]
-  reviewActiveRun: boolean
-  resolvingFileIds: Set<string>
-  onOpenFile: (file: DisplayEditedFile) => void
-  onResolveFile: (file: DisplayEditedFile, decision: 'accept' | 'reject') => void
-  onDismissFile: (fileId: string) => void
-}) {
-  const { t } = useI18n()
-  if (files.length === 0) {
-    return null
-  }
-
-  const additions = files.reduce((sum, file) => sum + file.additions, 0)
-  const deletions = files.reduce((sum, file) => sum + file.deletions, 0)
-  const label = files.length === 1 ? files[0]?.displayPath : `${String(files.length)} ${t('files')}`
-
-  return (
-    <details className="edit-summary">
-      <summary className="edit-summary__summary">
-        <span className="edit-summary__label">{label}</span>
-        <span className="edit-summary__stats">
-          <span className="edit-summary__add">+{additions}</span>
-          <span className="edit-summary__del">-{deletions}</span>
-        </span>
-      </summary>
-      <div className="edit-summary__list">
-        {files.map((file) => {
-          const fileId = file.fileId
-          const canDismiss = Boolean(fileId && file.status && file.status !== 'pending')
-          const canResolve = Boolean(fileId && file.status === 'pending' && typeof file.revision === 'number')
-          const resolving = Boolean(fileId && resolvingFileIds.has(fileId))
-          const resolveDisabled = reviewActiveRun || resolving
-          const resolveTitle = reviewActiveRun ? t('Available when the run finishes') : undefined
-          return (
-            <div key={fileId ?? file.path} className={`edit-summary__item${file.status ? ` edit-summary__item--${file.status}` : ''}`}>
-              <div className="edit-summary__content" title={file.reason}>
-                <span className="edit-summary__file">
-                  <span className="edit-summary__path">{file.displayPath}</span>
-                  {file.reason ? <span className="edit-summary__reason">{file.reason}</span> : null}
-                </span>
-                <span className="edit-summary__meta">
-                  <span className="edit-summary__stats">
-                    <span className="edit-summary__add">+{file.additions}</span>
-                    <span className="edit-summary__del">-{file.deletions}</span>
-                  </span>
-                  {typeof file.hunks === 'number' && file.hunks > 0 ? <span>{file.hunks} {t(file.hunks === 1 ? 'hunk' : 'hunks')}</span> : null}
-                  {file.status && file.status !== 'pending' ? <span className="edit-summary__state">{file.status}</span> : null}
-                </span>
-              </div>
-              <div className="edit-summary__actions">
-                <button
-                  type="button"
-                  className="edit-summary__action-button"
-                  onClick={() => onOpenFile(file)}
-                >
-                  {t('Open')}
-                </button>
-                {canResolve ? (
-                  <>
-                    <button
-                      type="button"
-                      className="edit-summary__action-button"
-                      disabled={resolveDisabled}
-                      title={resolveTitle}
-                      onClick={() => onResolveFile(file, 'accept')}
-                    >
-                      {t('Save')}
-                    </button>
-                    <button
-                      type="button"
-                      className="edit-summary__action-button edit-summary__action-button--reject"
-                      disabled={resolveDisabled}
-                      title={resolveTitle}
-                      onClick={() => onResolveFile(file, 'reject')}
-                    >
-                      {t('Reject')}
-                    </button>
-                  </>
-                ) : null}
-                {canDismiss && fileId ? (
-                  <button
-                    type="button"
-                    className="edit-summary__action-button"
-                    aria-label={`Dismiss ${file.displayPath}`}
-                    onClick={() => onDismissFile(fileId)}
-                  >
-                    {t('Dismiss')}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          )
-        })}
-      </div>
-    </details>
-  )
-}
-
-function mergeEditedFileSummaries(liveFiles: EditedFileSummary[], reviewFiles: InlineDiffFileSummary[]): DisplayEditedFile[] {
-  const merged = new Map<string, DisplayEditedFile>()
-
-  for (const file of liveFiles) {
-    merged.set(normalizeEditedFilePath(file.displayPath || file.path), file)
-  }
-
-  for (const file of reviewFiles) {
-    merged.set(normalizeEditedFilePath(file.displayPath || file.path), file)
-  }
-
-  return [...merged.values()]
-}
-
-function normalizeEditedFilePath(filePath: string): string {
-  const normalized = filePath.replace(/\\/gu, '/')
-  return /^[A-Za-z]:\//u.test(normalized) || normalized.startsWith('//') ? normalized.toLowerCase() : normalized
-}
-
-function TodoPanel({ todos }: { todos: TodoItem[] }) {
-  const { t } = useI18n()
-  const [open, setOpen] = useState(true)
-  const todoIdentity = todos.map((todo) => todo.content).join('\u001f')
-  const previousTodoIdentityRef = useRef('')
-
-  useEffect(() => {
-    if (todos.length === 0) {
-      previousTodoIdentityRef.current = ''
-      return
-    }
-
-    if (previousTodoIdentityRef.current !== todoIdentity) {
-      previousTodoIdentityRef.current = todoIdentity
-      setOpen(true)
-    }
-  }, [todoIdentity, todos.length])
-
-  if (todos.length === 0) {
-    return null
-  }
-
-  const completed = countCompletedTodos(todos)
-  const activeTodo = todos.find((todo) => normalizeTodoStatus(todo.status) === 'in_progress')
-  const summaryText = activeTodo?.content ?? todos.find((todo) => normalizeTodoStatus(todo.status) !== 'completed')?.content ?? t('All done')
-
-  return (
-    <details
-      className="composer-todo"
-      open={open}
-      onToggle={(event) => setOpen((event.currentTarget as HTMLDetailsElement).open)}
-    >
-      <summary className="composer-todo__summary">
-        <span className="composer-todo__chevron" aria-hidden="true" />
-        <span className="composer-todo__title">{t('Todos')}</span>
-        <span className="composer-todo__progress">
-          {completed}/{todos.length}
-        </span>
-        <span className="composer-todo__current">{summaryText}</span>
-      </summary>
-      <div className="composer-todo__list">
-        {todos.map((todo, index) => {
-          const status = normalizeTodoStatus(todo.status)
-          const statusKind = status === 'completed' ? 'completed' : status === 'in_progress' ? 'active' : 'pending'
-          return (
-            <div key={`${todo.content}-${String(index)}`} className={`composer-todo__item composer-todo__item--${statusKind}`}>
-              <span className={`composer-todo__mark composer-todo__mark--${statusKind}`} aria-hidden="true" />
-              <span className="composer-todo__content">{todo.content}</span>
-              <span className="composer-todo__state">{t(todoStatusLabel(todo.status))}</span>
-            </div>
-          )
-        })}
-      </div>
-    </details>
-  )
-}
-
-const AGENT_LIST_RETRY_DELAY_MS = 2000
-const AGENT_LIST_MAX_RETRIES = 6
-
-function normalizeAgentName(name: string) {
-  return name.trim().toLowerCase()
-}
-
-function AgentMenu({
-  agents,
-  selectedAgent,
-  onSelect,
-  loading,
-  error
-}: {
-  agents: AgentSummary[]
-  selectedAgent: string
-  onSelect: (name: string) => void
-  loading: boolean
-  error: string | null
-}) {
-  const { t } = useI18n()
-  const detailsRef = useRef<HTMLDetailsElement | null>(null)
-  const options = useMemo(() => getVisibleAgentOptions(agents, selectedAgent), [agents, selectedAgent])
-  const selected = options.find((agent) => normalizeAgentName(agent.name) === normalizeAgentName(selectedAgent)) ?? options[0]
-  const selectedLabel = selected ? getAgentLabel(selected) : ''
-
-  return (
-    <details className="agent-menu" ref={detailsRef}>
-      <summary className="agent-menu__summary" aria-label={`agent mode ${selected?.name || 'not selected'}`}>
-        <span className="agent-menu__value">{selectedLabel || (loading ? t('Loading') : t('Agent'))}</span>
-        <span className="agent-menu__chevron" aria-hidden="true" />
-      </summary>
-      <div className="agent-menu__panel" role="listbox" aria-label="agent mode">
-        {loading ? <div className="agent-menu__hint">{t('Loading...')}</div> : null}
-        {error ? <div className="agent-menu__error">{t(error)}</div> : null}
-        {options.length === 0 ? <div className="agent-menu__hint">{t('No agents')}</div> : null}
-        {options.map((agent) => {
-          const active = agent.name === selected?.name
-          return (
-            <button
-              key={agent.name}
-              type="button"
-              role="option"
-              aria-selected={active}
-              className={`agent-menu__option${active ? ' is-active' : ''}`}
-              title={agent.description}
-              onClick={() => {
-                onSelect(agent.name)
-                if (detailsRef.current) {
-                  detailsRef.current.open = false
-                }
-              }}
-            >
-              <span className="agent-menu__optionName">{getAgentLabel(agent)}</span>
-            </button>
-          )
-        })}
-      </div>
-    </details>
-  )
-}
-
-function QueuePanel({
-  items,
-  onUpdate,
-  onRemove
-}: {
-  items: QueuedPromptSummary[]
-  onUpdate: (id: string, message: string) => void
-  onRemove: (id: string) => void
-}) {
-  const { t } = useI18n()
-  const [editingId, setEditingId] = useState<string | null>(null)
-  const [draft, setDraft] = useState('')
-  const editInputRef = useRef<HTMLInputElement | null>(null)
-
-  useEffect(() => {
-    if (editingId && !items.some((item) => item.id === editingId)) {
-      setEditingId(null)
-      setDraft('')
-    }
-  }, [editingId, items])
-
-  useEffect(() => {
-    if (!editingId) {
-      return
-    }
-    const frame = window.requestAnimationFrame(() => {
-      editInputRef.current?.focus()
-      editInputRef.current?.select()
-    })
-    return () => window.cancelAnimationFrame(frame)
-  }, [editingId])
-
-  if (items.length === 0) {
-    return null
-  }
-
-  const finishEdit = () => {
-    if (!editingId || !draft.trim()) {
-      return
-    }
-    onUpdate(editingId, draft)
-    setEditingId(null)
-    setDraft('')
-  }
-
-  return (
-    <section className="composer-queue" aria-label={t('Queue')}>
-      <div className="composer-queue__header">
-        <ListOrdered size={14} aria-hidden="true" />
-        <span className="composer-queue__title">{t('Queue')}</span>
-        <span className="composer-queue__count">{items.length}</span>
-      </div>
-      <div className="composer-queue__list">
-        {items.map((item, index) => {
-          const editing = editingId === item.id
-          return (
-            <div key={item.id} className="composer-queue__item">
-              <span className="composer-queue__index">{index + 1}</span>
-              {editing ? (
-                <input
-                  ref={editInputRef}
-                  className="composer-queue__input"
-                  value={draft}
-                  onChange={(event) => setDraft(event.currentTarget.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault()
-                      finishEdit()
-                    } else if (event.key === 'Escape') {
-                      setEditingId(null)
-                      setDraft('')
-                    }
-                  }}
-                />
-              ) : (
-                <span className="composer-queue__message" title={item.message}>{item.message}</span>
-              )}
-              {item.attachmentCount > 0 ? (
-                <span className="composer-queue__attachments" title={t('{count} attachments', { count: item.attachmentCount })}>
-                  <Paperclip size={12} aria-hidden="true" />
-                  {item.attachmentCount}
-                </span>
-              ) : null}
-              <div className="composer-queue__actions">
-                {editing ? (
-                  <>
-                    <button type="button" onClick={finishEdit} disabled={!draft.trim()} aria-label={t('Save')} title={t('Save')}>
-                      <Check size={13} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingId(null)
-                        setDraft('')
-                      }}
-                      aria-label={t('Cancel')}
-                      title={t('Cancel')}
-                    >
-                      <X size={13} aria-hidden="true" />
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingId(item.id)
-                      setDraft(item.message)
-                    }}
-                    disabled={item.locked || Boolean(item.commandName)}
-                    aria-label={t('Edit queued message')}
-                    title={item.locked
-                      ? t('Queued message is already being delivered')
-                      : item.commandName
-                        ? t('Queued commands cannot be edited')
-                        : t('Edit queued message')}
-                  >
-                    <Pencil size={13} aria-hidden="true" />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => onRemove(item.id)}
-                  disabled={item.locked}
-                  aria-label={t('Remove queued message')}
-                  title={item.locked ? t('Queued message is already being delivered') : t('Remove queued message')}
-                >
-                  <Trash2 size={13} aria-hidden="true" />
-                </button>
-              </div>
-            </div>
-          )
-        })}
-      </div>
-    </section>
-  )
-}
-
-function QuestionBanner({
-  pending,
-  onReply,
-  onReject
-}: {
-  pending: PendingQuestionState
-  onReply: (questionId: string, answers: string[][]) => void
-  onReject: (questionId: string) => void
-}) {
-  const { t } = useI18n()
-  const [selected, setSelected] = useState<string[][]>(() => pending.questions.map(() => []))
-  const [customAnswers, setCustomAnswers] = useState<string[]>(() => pending.questions.map(() => ''))
-  const [questionIndex, setQuestionIndex] = useState(0)
-
-  useEffect(() => {
-    setSelected(pending.questions.map(() => []))
-    setCustomAnswers(pending.questions.map(() => ''))
-    setQuestionIndex(0)
-  }, [pending])
-
-  const answers = useMemo(
-    () =>
-      pending.questions.map((question, index) => {
-        const chosen = selected[index] ?? []
-        const custom = question.custom === false ? '' : (customAnswers[index] ?? '').trim()
-        if (!custom) {
-          return chosen
-        }
-        if (question.multiple) {
-          return Array.from(new Set([...chosen, custom]))
-        }
-        return [custom]
-      }),
-    [customAnswers, pending.questions, selected]
-  )
-
-  const canReply = answers.length === pending.questions.length && answers.every((answer) => answer.length > 0)
-  const page = getQuestionPage(questionIndex, pending.questions.length)
-  const question = pending.questions[page.index]
-  const inputType = question?.multiple ? 'checkbox' : 'radio'
-  const groupName = `${pending.questionId}-${String(page.index)}`
-
-  const toggleOption = (questionIndex: number, label: string, multiple: boolean | undefined) => {
-    setSelected((current) => {
-      const next = current.map((answer) => [...answer])
-      const answer = next[questionIndex] ?? []
-      if (!multiple) {
-        next[questionIndex] = [label]
-        return next
-      }
-      next[questionIndex] = answer.includes(label) ? answer.filter((item) => item !== label) : [...answer, label]
-      return next
-    })
-    setQuestionIndex(getQuestionIndexAfterOption(questionIndex, pending.questions.length, multiple))
-  }
-
-  return (
-    <div className="question-banner" role="alert">
-      <div className="question-banner__header">
-        <span>{t('Question needs input')}</span>
-        <div className="question-banner__pager">
-          <button
-            type="button"
-            onClick={() => setQuestionIndex(Math.max(0, page.index - 1))}
-            disabled={!page.hasPrevious}
-            aria-label={t('Previous question')}
-            title={t('Previous question')}
-          >
-            <ChevronLeft size={15} aria-hidden="true" />
-          </button>
-          <span aria-live="polite" title={t('Question {current} of {total}', { current: page.current, total: page.total })}>
-            {page.label}
-          </span>
-          <button
-            type="button"
-            onClick={() => setQuestionIndex(Math.min(page.total - 1, page.index + 1))}
-            disabled={!page.hasNext}
-            aria-label={t('Next question')}
-            title={t('Next question')}
-          >
-            <ChevronRight size={15} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-      <div className="question-banner__body">
-        {question ? (
-          <fieldset key={`${pending.questionId}-${String(page.index)}`} className="question-banner__question">
-              <legend>
-                <span className="question-banner__label">{question.header}</span>
-                <span className="question-banner__text">{question.question}</span>
-              </legend>
-              <div className="question-banner__options">
-                {question.options.map((option) => (
-                  <label key={option.label} className="question-banner__option">
-                    <input
-                      type={inputType}
-                      name={groupName}
-                      checked={(selected[page.index] ?? []).includes(option.label)}
-                      onChange={() => toggleOption(page.index, option.label, question.multiple)}
-                    />
-                    <span>
-                      <span className="question-banner__optionLabel">{option.label}</span>
-                      <span className="question-banner__optionDescription">{option.description}</span>
-                    </span>
-                  </label>
-                ))}
-              </div>
-              {question.custom !== false ? (
-                <input
-                  className="question-banner__custom"
-                  value={customAnswers[page.index] ?? ''}
-                  placeholder={t('Custom answer')}
-                  onChange={(event) => {
-                    const value = event.currentTarget.value
-                    setCustomAnswers((current) => {
-                      const next = [...current]
-                      next[page.index] = value
-                      return next
-                    })
-                  }}
-                />
-              ) : null}
-          </fieldset>
-        ) : null}
-      </div>
-      <div className="question-banner__actions">
-        <button type="button" onClick={() => onReply(pending.questionId, answers)} disabled={!canReply}>
-          {t('Reply')}
-        </button>
-        <button type="button" onClick={() => onReject(pending.questionId)}>
-          {t('Dismiss')}
-        </button>
-      </div>
-    </div>
-  )
-}
-
+import {
+  AGENT_LIST_MAX_RETRIES,
+  AGENT_LIST_RETRY_DELAY_MS,
+  AgentMenu,
+  ContextUsageIndicator,
+  formatHostLabel,
+  getDiagnosticsLabel,
+  getDiagnosticsState,
+  hasBlockingExportRequests,
+  hasBlockingSessionListRequests,
+  mergeEditedFileSummaries,
+  normalizeAgentName,
+  readInitialTheme,
+  RunActivityIndicator,
+  RunStatusDetails,
+  THEME_STORAGE_KEY,
+  type ActiveSubtask,
+  type DebugEntry,
+  type DisplayEditedFile,
+  type ExportRequestMeta,
+  type PastedImageState,
+  type PendingRunCompletion,
+  type QueuedDraftRecovery,
+  type SearchTarget,
+  type SessionListRequestMeta,
+  type ThemeMode,
+  type UiRunEvent
+} from './appPresentation'
+export type { UiRunEvent } from './appPresentation'
 export default function App() {
   const { language, setLanguage, t } = useI18n()
   const [status, setStatus] = useState('Connecting...')
@@ -925,48 +145,24 @@ export default function App() {
   const [debugPopoverOpen, setDebugPopoverOpen] = useState(false)
   const [debugLog, setDebugLog] = useState<DebugEntry[]>([])
 
-  const [selfcheck, setSelfcheck] = useState<SelfcheckSnapshot>({
-    opencode: { state: 'idle' },
-    health: { state: 'idle' },
-    sessions: { state: 'idle' },
-    models: { state: 'idle' },
-    agents: { state: 'idle' }
-  })
-
   const pushDebug = useCallback((entry: DebugEntry) => {
     setDebugLog((current) => [...current, entry].slice(-200))
   }, [])
+  const {
+    selfcheck,
+    markPending: markSelfcheckPending,
+    request: requestSelfcheck,
+    receiveResponse: receiveSelfcheckResponse,
+    scheduleRecovery: scheduleSelfcheckRecovery
+  } = useSelfcheck(pushDebug)
+  const {
+    hits: historySearchHits,
+    loading: historySearchLoading,
+    request: requestHistorySearch,
+    receiveResponse: receiveSessionSearchResponse,
+    receiveError: receiveSessionSearchError
+  } = useSessionSearch(pushDebug)
 
-  const selfcheckTimersRef = useRef<Partial<Record<keyof SelfcheckSnapshot, number>>>({})
-  const latestSelfcheckRequestIdRef = useRef<string | null>(null)
-  const transientServeRecoveryTimerRef = useRef<number | undefined>(undefined)
-
-  const startSelfcheckTimer = useCallback(
-    (key: keyof SelfcheckSnapshot, requestId: string) => {
-      const existing = selfcheckTimersRef.current[key]
-      if (existing) {
-        window.clearTimeout(existing)
-      }
-
-      selfcheckTimersRef.current[key] = window.setTimeout(() => {
-        setSelfcheck((current) => {
-          const target = current[key]
-          if (target.state !== 'pending' || target.lastRequestId !== requestId) {
-            return current
-          }
-          return {
-            ...current,
-            [key]: {
-              state: 'timeout',
-              detail: 'No response from extension',
-              lastRequestId: requestId
-            }
-          }
-        })
-      }, key === 'health' || key === 'opencode' ? 8000 : 4000)
-    },
-    []
-  )
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(() =>
     readPersistedSessionId(getVsCodeApi())
@@ -1001,7 +197,15 @@ export default function App() {
   const [providersError, setProvidersError] = useState<string | null>(null)
   const [loadingProviders, setLoadingProviders] = useState(false)
   const [selectedProviderId, setSelectedProviderId] = useState('')
-  const [composerValue, setComposerValue] = useState('')
+  const initialEditorDraft = useMemo(() => readEditorDraft(getVsCodeApi()), [])
+  const [composerValue, setComposerValue] = useState(initialEditorDraft.value)
+  const editorDraftRef = useRef(initialEditorDraft)
+  const editorDraftTranslateRef = useRef(t)
+  editorDraftTranslateRef.current = t
+  editorDraftRef.current = { ...editorDraftRef.current, value: composerValue }
+  useEffect(() => {
+    persistEditorDraft(getVsCodeApi(), { ...editorDraftRef.current, value: composerValue })
+  }, [composerValue])
   const [composerCursor, setComposerCursor] = useState(0)
   const [workspaceResources, setWorkspaceResources] = useState<WorkspaceResourceSummary[]>([])
   const [workspaceAttachments, setWorkspaceAttachments] = useState<WorkspaceResourceSummary[]>([])
@@ -1051,26 +255,16 @@ export default function App() {
   const thinkingSelection = toThinkingSelection(selectedThinkingOption)
   const thinkingEnabled = thinkingSelection.enabled
   const thinkingVariant = thinkingSelection.variant
-  const contextUsage = useMemo(() => {
-    for (let index = transcript.length - 1; index >= 0; index -= 1) {
-      const usage = transcript[index]?.contextUsage
-      if (!usage) {
-        continue
-      }
-      const model = models.find((entry) => entry.name === usage.model) ?? selectedModelSummary
-      if (model?.contextWindow) {
-        return { usage, contextWindow: model.contextWindow }
-      }
-    }
-    return selectedModelSummary?.contextWindow
-      ? {
-          usage: { usedTokens: 0, model: selectedModelSummary.name },
-          contextWindow: selectedModelSummary.contextWindow
-        }
-      : null
-  }, [models, selectedModelSummary, transcript])
+  const contextUsage = useMemo(() => getLatestContextUsage(transcript, models, selectedModel), [models, selectedModel, transcript])
+  const turnUsage = useMemo(() => summarizeUsage(getLatestTurnMessages(transcript)), [transcript])
+  const sessionUsage = useMemo(() => summarizeUsage(transcript), [transcript])
   const displayedTranscript = useMemo(() => compactTranscript(transcript), [transcript])
 
+  const [usageDialogOpen, setUsageDialogOpen] = useState(false)
+  const usageDialogSessionRef = useRef(selectedSessionId)
+  const [plansDialogOpen, setPlansDialogOpen] = useState(false)
+  const [planSourceTarget, setPlanSourceTarget] = useState<PlanSourceTarget | null>(null)
+  const plansDialogSessionRef = useRef(selectedSessionId)
   const [modelDialogOpen, setModelDialogOpen] = useState(false)
   const [providerSettingsOpen, setProviderSettingsOpen] = useState(false)
   const [sessionDialogOpen, setSessionDialogOpen] = useState(false)
@@ -1079,8 +273,6 @@ export default function App() {
   const [sessionFindOptions, setSessionFindOptions] = useState<TranscriptSearchOptions>({})
   const [sessionFindIndex, setSessionFindIndex] = useState(0)
   const [historySearchQuery, setHistorySearchQuery] = useState('')
-  const [historySearchHits, setHistorySearchHits] = useState<SessionSearchHit[]>([])
-  const [historySearchLoading, setHistorySearchLoading] = useState(false)
   const [historyHighlightActive, setHistoryHighlightActive] = useState(false)
   const [historyHighlightReady, setHistoryHighlightReady] = useState(false)
   const [pendingSearchTarget, setPendingSearchTarget] = useState<SearchTarget | null>(null)
@@ -1102,12 +294,48 @@ export default function App() {
   }>(null)
   const [pendingQuestion, setPendingQuestion] = useState<PendingQuestionState | null>(null)
 
+  const closePlans = useCallback(() => {
+    setPlansDialogOpen(false)
+    setPlanSourceTarget(null)
+  }, [])
+  const openPlans = useCallback((sourceTarget: PlanSourceTarget | null = null) => {
+    setUsageDialogOpen(false)
+    setResourceDialogKind(null)
+    setModelDialogOpen(false)
+    setProviderSettingsOpen(false)
+    setSessionDialogOpen(false)
+    setTimelineDialogOpen(false)
+    setExportDialogOpen(false)
+    setPlanSourceTarget(sourceTarget)
+    setPlansDialogOpen(true)
+  }, [])
+
+  useEffect(() => {
+    if (plansDialogSessionRef.current !== selectedSessionId) {
+      plansDialogSessionRef.current = selectedSessionId
+      if (planSourceTarget) closePlans()
+    }
+  }, [closePlans, planSourceTarget, selectedSessionId])
+
+  useEffect(() => {
+    if (plansDialogOpen && (usageDialogOpen || resourceDialogKind || modelDialogOpen
+      || providerSettingsOpen || sessionDialogOpen || timelineDialogOpen || exportDialogOpen)) {
+      closePlans()
+    }
+  }, [closePlans, exportDialogOpen, modelDialogOpen, plansDialogOpen, providerSettingsOpen,
+    resourceDialogKind, sessionDialogOpen, timelineDialogOpen, usageDialogOpen])
+
+  useEffect(() => {
+    if (usageDialogSessionRef.current !== selectedSessionId) {
+      usageDialogSessionRef.current = selectedSessionId
+      setUsageDialogOpen(false)
+    }
+  }, [selectedSessionId])
+
   const [, setLastRunPartKind] = useState<'text' | 'tool' | 'reasoning' | 'image' | 'unknown' | null>(null)
 
   const readyRequestIdRef = useRef<string>('')
   const sessionsRequestIdsRef = useRef<Map<string, SessionListRequestMeta>>(new Map())
-  const sessionSearchRequestIdsRef = useRef<Set<string>>(new Set())
-  const latestSessionSearchRequestIdRef = useRef<string | null>(null)
   const exportRequestIdsRef = useRef<Map<string, ExportRequestMeta>>(new Map())
   const markdownExportRequestIdsRef = useRef<Set<string>>(new Set())
   const subtaskTranscriptRequestIdsRef = useRef<Map<string, string>>(new Map())
@@ -1166,6 +394,8 @@ export default function App() {
 
   const allowAutoSelectSessionRef = useRef(true)
   const isRunningRef = useRef(false)
+  const planExecutionPendingRef = useRef<() => boolean>(() => false)
+  const restoredPlanSelectionRef = useRef<string | null>(null)
   const suppressNextSessionAutoExportRef = useRef(selectedSessionId === null)
 
   const sessionsRef = useRef<SessionSummary[]>([])
@@ -1244,15 +474,7 @@ export default function App() {
     })
 
     if (!background) {
-      setSelfcheck((current) => ({
-        ...current,
-        sessions: {
-          state: 'pending',
-          detail: 'Request sent',
-          lastRequestId: requestId
-        }
-      }))
-      startSelfcheckTimer('sessions', requestId)
+      markSelfcheckPending('sessions', requestId)
       setLoadingSessions(true)
       setSessionsError(null)
     }
@@ -1262,109 +484,7 @@ export default function App() {
       type: 'sessions.list',
       requestId
     })
-  }, [pushDebug, startSelfcheckTimer])
-
-  const requestSelfcheck = useCallback(() => {
-    try {
-      const vscode = getVsCodeApi()
-      if (!vscode) {
-        pushDebug({
-          at: new Date().toISOString(),
-          kind: 'tx',
-          type: 'selfcheck.run',
-          detail: 'Not running in VS Code'
-        })
-        setSelfcheck({
-          opencode: { state: 'error', detail: 'Not running in VS Code' },
-          health: { state: 'error', detail: 'Not running in VS Code' },
-          sessions: { state: 'error', detail: 'Not running in VS Code' },
-          models: { state: 'error', detail: 'Not running in VS Code' },
-          agents: { state: 'error', detail: 'Not running in VS Code' }
-        })
-        return
-      }
-
-      const requestId = createRequestId()
-      latestSelfcheckRequestIdRef.current = requestId
-      pushDebug({
-        at: new Date().toISOString(),
-        kind: 'tx',
-        type: 'selfcheck.run',
-        requestId
-      })
-
-      setSelfcheck((current) => ({
-        opencode:
-          current.opencode.state === 'ok'
-            ? { ...current.opencode, detail: 'Refreshing', lastRequestId: requestId }
-            : { state: 'pending', detail: 'Request sent', lastRequestId: requestId },
-        health:
-          current.health.state === 'ok'
-            ? { ...current.health, detail: 'Refreshing', lastRequestId: requestId }
-            : { state: 'pending', detail: 'Request sent', lastRequestId: requestId },
-        sessions: { state: 'pending', detail: 'Request sent', lastRequestId: requestId },
-        models: { state: 'pending', detail: 'Request sent', lastRequestId: requestId },
-        agents: { state: 'pending', detail: 'Request sent', lastRequestId: requestId }
-      }))
-
-      startSelfcheckTimer('opencode', requestId)
-      startSelfcheckTimer('health', requestId)
-      startSelfcheckTimer('sessions', requestId)
-      startSelfcheckTimer('models', requestId)
-      startSelfcheckTimer('agents', requestId)
-
-      vscode.postMessage({
-        type: 'selfcheck.run',
-        requestId
-      })
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error)
-      pushDebug({
-        at: new Date().toISOString(),
-        kind: 'rx',
-        type: 'selfcheck.run',
-        ok: false,
-        detail
-      })
-      setSelfcheck({
-        opencode: { state: 'error', detail },
-        health: { state: 'error', detail },
-        sessions: { state: 'error', detail },
-        models: { state: 'error', detail },
-        agents: { state: 'error', detail }
-      })
-    }
-  }, [pushDebug, startSelfcheckTimer])
-
-  const requestHistorySearch = useCallback((query: string) => {
-    const vscode = getVsCodeApi()
-    const normalized = query.trim()
-    if (!vscode) {
-      setHistorySearchHits([])
-      setHistorySearchLoading(false)
-      return
-    }
-
-    for (const requestId of sessionSearchRequestIdsRef.current) {
-      sessionSearchRequestIdsRef.current.delete(requestId)
-    }
-    const requestId = createRequestId()
-    latestSessionSearchRequestIdRef.current = requestId
-    sessionSearchRequestIdsRef.current.add(requestId)
-    setHistorySearchLoading(Boolean(normalized))
-    pushDebug({
-      at: new Date().toISOString(),
-      kind: 'tx',
-      type: 'sessions.search',
-      requestId,
-      detail: normalized
-    })
-    vscode.postMessage({
-      type: 'sessions.search',
-      requestId,
-      payload: { query: normalized }
-    })
-  }, [pushDebug])
+  }, [markSelfcheckPending, pushDebug])
 
   const currentSearchMatches = useMemo(() => (
     sessionFindOpen && sessionFindQuery.trim()
@@ -1456,24 +576,6 @@ export default function App() {
     const timer = window.setTimeout(() => requestHistorySearch(historySearchQuery), 220)
     return () => window.clearTimeout(timer)
   }, [historySearchQuery, requestHistorySearch, sessionDialogOpen])
-
-  const scheduleTransientServeRecovery = useCallback(() => {
-    if (transientServeRecoveryTimerRef.current !== undefined) {
-      return
-    }
-
-    transientServeRecoveryTimerRef.current = window.setTimeout(() => {
-      transientServeRecoveryTimerRef.current = undefined
-      requestSelfcheck()
-    }, 250)
-  }, [requestSelfcheck])
-
-  useEffect(() => () => {
-    if (transientServeRecoveryTimerRef.current !== undefined) {
-      window.clearTimeout(transientServeRecoveryTimerRef.current)
-      transientServeRecoveryTimerRef.current = undefined
-    }
-  }, [])
 
   const requestSessionExport = useCallback((sessionId: string, options?: { background?: boolean }) => {
     const vscode = getVsCodeApi()
@@ -1599,7 +701,7 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [activeSubtask, requestSubtaskTranscript])
 
-  const applyLiveRunEvent = useCallback((event: Extract<UiRunEvent, { type: 'part' } | { type: 'context.usage' } | { type: 'error' }>, assistantIndex: number) => {
+  const applyLiveRunEvent = useCallback((event: Extract<UiRunEvent, { type: 'part' } | { type: 'context.usage' } | { type: 'message.usage' } | { type: 'error' }>, assistantIndex: number) => {
     const nextTranscript = applyRunEventToTranscript(transcriptRef.current, event, assistantIndex)
     transcriptRef.current = nextTranscript
     setTranscript(nextTranscript)
@@ -1650,6 +752,7 @@ export default function App() {
       ? completedTranscript[active.assistantIndex]
       : undefined
     setEditedFiles(assistantMessage ? summarizeEditedFiles([assistantMessage], workspaceFolderPath) : [])
+    isRunningRef.current = false
     setIsRunning(false)
     setLastRunPartKind(null)
     setPendingPermission(null)
@@ -1689,10 +792,21 @@ export default function App() {
   }, [requestSessionExport, workspaceFolderPath])
 
   const restoreActiveRun = useCallback((snapshot: ActiveRunSnapshot) => {
+    if (snapshot.planExecution && restoredPlanSelectionRef.current !== snapshot.requestId) {
+      restoredPlanSelectionRef.current = snapshot.requestId
+      const options = snapshot.planExecution.options
+      setSelectedModel(options.model)
+      setSelectedAgent(options.agent)
+      setThinkingPreferences((current) => ({
+        ...current,
+        [options.model]: getThinkingSelectionValue(options.thinking === true, options.variant ?? '')
+      }))
+    }
     const recoveredTranscript = snapshot.transcript.map((message) => ({
       ...message,
       parts: message.parts.map((part) => ({ ...part })),
-      ...(message.contextUsage ? { contextUsage: { ...message.contextUsage } } : {})
+      ...(message.contextUsage ? { contextUsage: { ...message.contextUsage } } : {}),
+      ...(message.messageUsage ? { messageUsage: message.messageUsage.map((usage) => ({ ...usage })) } : {})
     }))
     let assistantIndex = snapshot.assistantIndex
     if (assistantIndex < 0 || recoveredTranscript[assistantIndex]?.role !== 'assistant') {
@@ -1752,6 +866,10 @@ export default function App() {
       selectedSessionIdRef.current = snapshot.sessionId
       suppressNextSessionAutoExportRef.current = true
       setSelectedSessionId(snapshot.sessionId)
+    } else if (snapshot.startedNewSession && snapshot.planExecution) {
+      selectedSessionIdRef.current = null
+      suppressNextSessionAutoExportRef.current = true
+      setSelectedSessionId(null)
     }
   }, [workspaceFolderPath])
 
@@ -1775,7 +893,7 @@ export default function App() {
   }, [completeRun, restoreActiveRun])
 
   const selectSession = useCallback((sessionId: string | null, options?: { suppressAutoExport?: boolean; allowDuringRun?: boolean }) => {
-    if (isRunningRef.current && options?.allowDuringRun !== true) {
+    if ((isRunningRef.current || planExecutionPendingRef.current()) && options?.allowDuringRun !== true) {
       setRunStatus('Cannot switch session while running')
       return
     }
@@ -1798,7 +916,7 @@ export default function App() {
   }, [clearSettledRunIndicator])
 
   const openHistorySearchHit = useCallback((hit: SessionSearchHit) => {
-    if (isRunningRef.current) {
+    if (isRunningRef.current || planExecutionPendingRef.current()) {
       setRunStatus('Cannot switch session while running')
       return
     }
@@ -1916,7 +1034,7 @@ export default function App() {
       if (!sessionId || !messageId || revertRequestIdsRef.current.size > 0) {
         return
       }
-      if (isRunningRef.current) {
+      if (isRunningRef.current || planExecutionPendingRef.current()) {
         setRunStatus('Cannot undo while running')
         return
       }
@@ -1979,7 +1097,7 @@ export default function App() {
       if (!sessionId || !messageId || forkRequestIdsRef.current.size > 0) {
         return
       }
-      if (isRunningRef.current) {
+      if (isRunningRef.current || planExecutionPendingRef.current()) {
         setRunStatus('Cannot fork while running')
         return
       }
@@ -2253,15 +1371,7 @@ export default function App() {
       detail: forceRefresh ? 'forceRefresh=true' : undefined
     })
 
-    setSelfcheck((current) => ({
-      ...current,
-      models: {
-        state: 'pending',
-        detail: 'Request sent',
-        lastRequestId: requestId
-      }
-    }))
-    startSelfcheckTimer('models', requestId)
+    markSelfcheckPending('models', requestId)
     modelsRequestIdsRef.current.add(requestId)
     setLoadingModels(true)
     setModelsError(null)
@@ -2273,7 +1383,7 @@ export default function App() {
       requestId,
       payload: forceRefresh ? { forceRefresh: true } : undefined
     })
-  }, [pushDebug, startSelfcheckTimer])
+  }, [markSelfcheckPending, pushDebug])
 
   const requestProviders = useCallback((options?: { forceRefresh?: boolean }) => {
     const vscode = getVsCodeApi()
@@ -2317,15 +1427,7 @@ export default function App() {
       requestId
     })
 
-    setSelfcheck((current) => ({
-      ...current,
-      agents: {
-        state: 'pending',
-        detail: 'Request sent',
-        lastRequestId: requestId
-      }
-    }))
-    startSelfcheckTimer('agents', requestId)
+    markSelfcheckPending('agents', requestId)
     agentsRequestIdsRef.current.add(requestId)
     setLoadingAgents(true)
     setAgentsError(null)
@@ -2333,7 +1435,7 @@ export default function App() {
       type: 'agents.list',
       requestId
     })
-  }, [pushDebug, startSelfcheckTimer])
+  }, [markSelfcheckPending, pushDebug])
 
   useEffect(
     () => () => {
@@ -2429,6 +1531,46 @@ export default function App() {
     })
   }, [])
 
+  const onPlanExecution = useCallback((snapshot: ActiveRunSnapshot | TerminalRunSnapshot, currentView: boolean) => {
+    if (lastRecoveredTerminalRequestIdRef.current === snapshot.requestId) return
+    const active = activeRunRef.current
+    if (active && active.requestId !== snapshot.requestId) return
+    moveSessionExportsToBackground(selectedSessionIdRef.current)
+    if ('outcome' in snapshot) {
+      selectedSessionIdRef.current = snapshot.sessionId ?? null
+      suppressNextSessionAutoExportRef.current = true
+      setSelectedSessionId(snapshot.sessionId ?? null)
+      restoreTerminalRun(snapshot)
+    } else if (shouldRestoreActiveSnapshot(snapshot, {
+      activeRequestId: active?.requestId ?? null,
+      currentRevision: activeRunRevisionRef.current
+    })) {
+      setReviewFiles([])
+      setReviewActiveRun(false)
+      setResolvingReviewFileIds(new Set())
+      restoreActiveRun(snapshot)
+    }
+    if (currentView) closePlans()
+  }, [closePlans, moveSessionExportsToBackground, restoreActiveRun, restoreTerminalRun])
+
+  const planAgents = getSelectableAgents(agents).filter((agent) => agent.name.trim().toLowerCase() !== 'plan')
+  const defaultPlanAgent = planAgents.find((agent) => agent.name === selectedAgent)?.name
+    ?? planAgents.find((agent) => agent.name.trim().toLowerCase() === 'build')?.name ?? planAgents[0]?.name ?? ''
+  const defaultPlanModel = models.find((model) => model.name === selectedModel)?.name ?? models[0]?.name ?? ''
+  const plans = usePlans(plansDialogOpen, planSourceTarget, {
+    model: defaultPlanModel,
+    agent: defaultPlanAgent,
+    sessionMode: 'new',
+    thinking: defaultPlanModel === selectedModel && thinkingEnabled,
+    variant: defaultPlanModel === selectedModel ? thinkingVariant || undefined : undefined
+  }, onPlanExecution)
+  planExecutionPendingRef.current = plans.isExecutionPending
+
+  const saveResponseAsPlan = useCallback((messageId: string) => {
+    if (!selectedSessionId || isRunningRef.current || planExecutionPendingRef.current()) return
+    openPlans({ sessionId: selectedSessionId, messageId })
+  }, [openPlans, selectedSessionId])
+
   const openModelDialog = useCallback(() => {
     const nextProviderId = splitModel(selectedModel)?.providerID
     if (nextProviderId) {
@@ -2448,9 +1590,13 @@ export default function App() {
       setRunStatus('Not running in VS Code')
       return
     }
+    if (planExecutionPendingRef.current()) {
+      setRunStatus('A plan execution is pending.')
+      return
+    }
 
     const message = composerValue.trim()
-    if (!selectedModel || !selectedAgent || message.length === 0 || isRunning) {
+    if (!selectedModel || !selectedAgent || message.length === 0 || isRunning || isRunningRef.current) {
       return
     }
 
@@ -2466,6 +1612,7 @@ export default function App() {
     moveSessionExportsToBackground(selectedSessionId)
     runStartRequestIdRef.current = requestId
     setIsRunning(true)
+    isRunningRef.current = true
     setRunStatus('Running…')
     setEditedFiles([])
     setPendingPermission(null)
@@ -2627,7 +1774,7 @@ export default function App() {
         name: '/new',
         hint: 'Start new session',
         run: () => {
-          if (isRunningRef.current) {
+          if (isRunningRef.current || planExecutionPendingRef.current()) {
             setRunStatus('Cannot start new session while running')
             return
           }
@@ -2648,7 +1795,7 @@ export default function App() {
             setRunStatus('No session selected')
             return
           }
-          if (isRunningRef.current) {
+          if (isRunningRef.current || planExecutionPendingRef.current()) {
             setRunStatus('Cannot undo while running')
             return
           }
@@ -2664,7 +1811,7 @@ export default function App() {
             setRunStatus('No session selected')
             return
           }
-          if (isRunningRef.current) {
+          if (isRunningRef.current || planExecutionPendingRef.current()) {
             setRunStatus('Cannot redo while running')
             return
           }
@@ -2739,6 +1886,11 @@ export default function App() {
           setExportDialogError(null)
           setExportDialogOpen(true)
         }
+      },
+      {
+        name: '/plans',
+        hint: 'Saved plans',
+        run: () => openPlans()
       },
       {
         name: '/mcp',
@@ -2884,7 +2036,7 @@ export default function App() {
     }
 
     return cmds
-  }, [agents, composerCommands, composerMcpServers, composerSkills, deleteArmed, handleDeleteSession, openModelDialog, requestSessionRedo, requestSessions, requestSessionTimeline, requestSessionUndo, selectSession, selectThinkingOption, thinkingOptions])
+  }, [agents, composerCommands, composerMcpServers, composerSkills, deleteArmed, handleDeleteSession, openModelDialog, openPlans, requestSessionRedo, requestSessions, requestSessionTimeline, requestSessionUndo, selectSession, selectThinkingOption, thinkingOptions])
 
   const commandState = useMemo(() => {
     const raw = composerValue
@@ -3062,6 +2214,16 @@ export default function App() {
         return
       }
 
+      if (plansDialogOpen) {
+        event.preventDefault()
+        closePlans()
+        return
+      }
+      if (usageDialogOpen) {
+        event.preventDefault()
+        setUsageDialogOpen(false)
+        return
+      }
       if (resourceDialogKind) {
         event.preventDefault()
         setResourceDialogKind(null)
@@ -3090,14 +2252,15 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isRunning, modelDialogOpen, pendingPermission, requestPermissionReply, resourceDialogKind, sessionDialogOpen, stopRun])
+  }, [closePlans, isRunning, modelDialogOpen, pendingPermission, plansDialogOpen, requestPermissionReply, resourceDialogKind, sessionDialogOpen, stopRun, usageDialogOpen])
 
   useEffect(() => {
-    if (!pendingPermission) {
+    if (!pendingPermission || usageDialogOpen || resourceDialogKind || plansDialogOpen) {
       return
     }
-    window.requestAnimationFrame(() => permissionAllowButtonRef.current?.focus())
-  }, [pendingPermission])
+    const frame = window.requestAnimationFrame(() => permissionAllowButtonRef.current?.focus())
+    return () => window.cancelAnimationFrame(frame)
+  }, [pendingPermission, plansDialogOpen, resourceDialogKind, usageDialogOpen])
 
   useEffect(() => {
     const vscode = getVsCodeApi()
@@ -3119,6 +2282,33 @@ export default function App() {
     const onMessage = (event: MessageEvent<unknown>) => {
       const message = event.data
       if (!isExtensionResponseMessage(message)) {
+        return
+      }
+
+      if (message.type === 'composer.draft' && message.ok) {
+        const instructions = {
+          explain: 'Explain the selected code, including its behavior and important edge cases.',
+          tests: 'Add focused tests for the selected code using this project\'s existing test framework, and run the relevant tests.',
+          fix: 'Fix the following editor diagnostics with a focused change, then run the relevant checks.'
+        }
+        const next = appendEditorDraft(editorDraftRef.current, message.requestId, editorDraftTranslateRef.current(instructions[message.payload.action]), message.payload.context)
+        editorDraftRef.current = next
+        persistEditorDraft(vscode, next)
+        setComposerValue(next.value)
+        setComposerCursor(next.value.length)
+        setSessionDialogOpen(false)
+        setModelDialogOpen(false)
+        setUsageDialogOpen(false)
+        closePlans()
+        setResourceDialogKind(null)
+        setTimelineDialogOpen(false)
+        setExportDialogOpen(false)
+        setActiveSubtask(null)
+        vscode.postMessage({ type: 'composer.draft.ack', requestId: message.requestId })
+        window.requestAnimationFrame(() => {
+          composerRef.current?.focus()
+          composerRef.current?.setSelectionRange(next.value.length, next.value.length)
+        })
         return
       }
 
@@ -3241,13 +2431,7 @@ export default function App() {
       }
 
       if (message.type === 'sessions.search.response' && message.ok) {
-        if (!sessionSearchRequestIdsRef.current.has(message.requestId)
-          || latestSessionSearchRequestIdRef.current !== message.requestId) {
-          return
-        }
-        sessionSearchRequestIdsRef.current.delete(message.requestId)
-        setHistorySearchHits(message.payload.hits)
-        setHistorySearchLoading(false)
+        receiveSessionSearchResponse(message)
         return
       }
 
@@ -3276,7 +2460,8 @@ export default function App() {
         if (lastCompleted && lastCompleted.sessionId === targetSessionId) {
           const exported = mergeLocalRunErrors(
             runErrorTranscriptsRef.current.get(targetSessionId) ?? lastCompleted.localTranscript,
-            mergeLocalImageParts(lastCompleted.localTranscript, compactTranscript(message.payload.messages))
+            mergeLocalMessageUsage(lastCompleted.localTranscript,
+              mergeLocalImageParts(lastCompleted.localTranscript, compactTranscript(message.payload.messages)))
           )
           const hasLocalAssistantText = hasAnyAssistantText(lastCompleted.localTranscript)
           const exportCaughtUp = isExportAtLeastAsComplete(exported, lastCompleted.localTranscript)
@@ -3304,7 +2489,8 @@ export default function App() {
         } else {
           const exported = mergeLocalRunErrors(
             runErrorTranscriptsRef.current.get(targetSessionId) ?? transcriptRef.current,
-            mergeLocalImageParts(transcriptRef.current, compactTranscript(message.payload.messages))
+            mergeLocalMessageUsage(transcriptRef.current,
+              mergeLocalImageParts(transcriptRef.current, compactTranscript(message.payload.messages)))
           )
           transcriptRef.current = exported
           setTranscript(exported)
@@ -3692,18 +2878,7 @@ export default function App() {
       }
 
       if (message.type === 'selfcheck.response' && message.ok) {
-        const rid = message.requestId
-        if (latestSelfcheckRequestIdRef.current !== rid) {
-          return
-        }
-        pushDebug({
-          at: new Date().toISOString(),
-          kind: 'rx',
-          type: 'selfcheck.response',
-          requestId: rid,
-          ok: true,
-          detail: `opencode=${message.payload.opencode?.version ?? message.payload.opencodeBinary}`
-        })
+        if (!receiveSelfcheckResponse(message)) return
         if (message.payload.health.ok) {
           const location = formatHostLabel(message.payload.hostKind, message.payload.remoteName)
           const versionLabel = message.payload.opencode?.version ? ` · opencode ${message.payload.opencode.version}` : ''
@@ -3712,42 +2887,6 @@ export default function App() {
             : `Unsupported host: ${location}`
           clearTransientServeErrors()
         }
-        setSelfcheck((current) => {
-          const currentRid = current.health.lastRequestId
-          if (currentRid && currentRid !== rid) {
-            return current
-          }
-
-          const toState = (v: { ok: true; count: number } | { ok: false; error: string }): SelfcheckState =>
-            v.ok
-              ? { state: 'ok', detail: `count=${String(v.count)}`, lastRequestId: rid }
-              : { state: 'error', detail: v.error, lastRequestId: rid }
-
-          const opencode = message.payload.opencode
-          const opencodeState: SelfcheckState = !opencode
-            ? { state: 'error', detail: 'Version unavailable', lastRequestId: rid }
-            : opencode.warning
-              ? { state: 'error', detail: opencode.warning, lastRequestId: rid }
-              : {
-                  state: 'ok',
-                  detail: opencode.version ? `version=${opencode.version}` : opencode.binary,
-                  lastRequestId: rid
-                }
-
-          return {
-            opencode: opencodeState,
-            health: message.payload.health.ok
-              ? {
-                  state: 'ok',
-                  detail: message.payload.health.version ? `version=${message.payload.health.version}` : 'healthy',
-                  lastRequestId: rid
-                }
-              : { state: 'error', detail: message.payload.health.error, lastRequestId: rid },
-            sessions: toState(message.payload.sessions),
-            models: toState(message.payload.models),
-            agents: toState(message.payload.agents)
-          }
-        })
         return
       }
 
@@ -3897,7 +3036,7 @@ export default function App() {
           return
         }
 
-        if (message.payload.event.type === 'context.usage') {
+        if (message.payload.event.type === 'context.usage' || message.payload.event.type === 'message.usage') {
           applyLiveRunEvent(message.payload.event, active.assistantIndex)
           return
         }
@@ -3990,7 +3129,7 @@ export default function App() {
           detail: message.error
         })
         if (isTransientServeError(message.error)) {
-          scheduleTransientServeRecovery()
+          scheduleSelfcheckRecovery()
         }
         if (message.requestId === readyRequestIdRef.current) {
           setStatus(`Connection failed: ${message.error}`)
@@ -4014,12 +3153,7 @@ export default function App() {
           return
         }
 
-        if (sessionSearchRequestIdsRef.current.has(message.requestId)) {
-          sessionSearchRequestIdsRef.current.delete(message.requestId)
-          if (latestSessionSearchRequestIdRef.current === message.requestId) {
-            setHistorySearchLoading(false)
-            setHistorySearchHits([])
-          }
+        if (receiveSessionSearchError(message)) {
           return
         }
 
@@ -4296,14 +3430,18 @@ export default function App() {
     requestModels,
     requestProviders,
     requestSelfcheck,
-    scheduleTransientServeRecovery,
+    scheduleSelfcheckRecovery,
     requestSessions,
     requestSessionExport,
+    receiveSessionSearchError,
+    receiveSessionSearchResponse,
     timelineDialogOpen,
     requestSessionTimeline,
     restoreActiveRun,
+    closePlans,
     restoreTerminalRun,
-    selectSession
+    selectSession,
+    receiveSelfcheckResponse
   ])
 
   useEffect(() => {
@@ -4522,6 +3660,18 @@ export default function App() {
             <RunActivityIndicator status={runStatus} />
             <button
               type="button"
+              className={`topbar__icon-button${plansDialogOpen ? ' is-active' : ''}`}
+              onClick={() => openPlans()}
+              aria-label={t('Plans')}
+              title={t('Plans')}
+              aria-haspopup="dialog"
+              aria-expanded={plansDialogOpen}
+              aria-controls="plans-dialog"
+            >
+              <ClipboardList size={16} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
               className={`topbar__icon-button${sessionFindOpen ? ' is-active' : ''}`}
               onClick={() => sessionFindOpen ? closeSessionFind() : openSessionFind()}
               aria-label={sessionFindOpen ? t('Close search') : t('Search current conversation')}
@@ -4544,7 +3694,7 @@ export default function App() {
               type="button"
               className="topbar__icon-button"
               onClick={() => {
-                if (isRunningRef.current) {
+                if (isRunningRef.current || planExecutionPendingRef.current()) {
                   setRunStatus('Cannot start new session while running')
                   return
                 }
@@ -4718,6 +3868,9 @@ export default function App() {
                   requestSessionFork(selectedSessionId, messageId)
                 }
               }}
+              onSavePlan={saveResponseAsPlan}
+              savingPlanMessageId={plans.state.action?.operation === 'plans.source' || plans.state.action?.operation === 'plans.create'
+                ? planSourceTarget?.messageId ?? null : null}
               revertingMessageId={revertingMessageId}
               forkingMessageId={forkingMessageId}
               searchQuery={sessionFindOpen ? sessionFindQuery : (historySearchActiveForSelected ? pendingSearchTarget?.query ?? '' : '')}
@@ -4832,7 +3985,7 @@ export default function App() {
                   : undefined
             }
             placeholder={t('Type a message...')}
-            rows={2}
+            rows={Math.min(8, Math.max(2, composerValue.split('\n').length))}
             onPaste={(e) => {
               const items = e.clipboardData?.items
               if (!items) {
@@ -5093,7 +4246,12 @@ export default function App() {
             ))}
           </select>
 
-          {contextUsage ? <ContextUsageIndicator usage={contextUsage.usage} contextWindow={contextUsage.contextWindow} /> : null}
+          <ContextUsageIndicator
+            usedTokens={contextUsage.usedTokens}
+            contextWindow={contextUsage.contextWindow}
+            open={usageDialogOpen}
+            onClick={() => setUsageDialogOpen(true)}
+          />
 
           {isRunning ? (
             <button
@@ -5112,7 +4270,7 @@ export default function App() {
               type="button"
               className="composer-stack__send"
               onClick={submitComposer}
-              disabled={composerValue.trim().length === 0 || (!commandState.open && (!selectedModel || !selectedAgent))}
+              disabled={plans.state.executionPending || composerValue.trim().length === 0 || (!commandState.open && (!selectedModel || !selectedAgent))}
               aria-label={t('Send')}
               title={t('Send')}
             >
@@ -5124,6 +4282,28 @@ export default function App() {
         </div>
         </section>
       </section>
+
+      <PlansDialog
+        open={plansDialogOpen}
+        controls={plans}
+        models={models}
+        agents={agents}
+        running={isRunning}
+        onClose={closePlans}
+        onOpenFileReference={openFileReference}
+        onViewRun={(sessionId) => {
+          if (isRunningRef.current || planExecutionPendingRef.current()) return
+          closePlans()
+          selectSession(sessionId)
+        }}
+      />
+      <UsageDialog
+        open={usageDialogOpen}
+        onClose={() => setUsageDialogOpen(false)}
+        context={contextUsage}
+        turn={turnUsage}
+        session={sessionUsage}
+      />
 
       <ModelDialog
         open={modelDialogOpen}

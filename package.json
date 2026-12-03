@@ -2,7 +2,7 @@
   "name": "opencode-ui-vscode",
   "displayName": "opencode-ui",
   "publisher": "tiyuhujiao",
-  "version": "1.0.24",
+  "version": "1.0.35",
   "description": "Visual OpenCode workspace for VS Code with custom providers, inline diffs, and bilingual UI.",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -66,8 +66,53 @@
       {
         "command": "opencodeUI.showDiagnostics",
         "title": "OpenCode UI: Show Diagnostics"
+      },
+      {
+        "command": "opencodeUI.explainSelection",
+        "title": "OpenCode UI: Explain Selection",
+        "enablement": "editorHasSelection"
+      },
+      {
+        "command": "opencodeUI.generateSelectionTests",
+        "title": "OpenCode UI: Generate Tests for Selection",
+        "enablement": "editorHasSelection"
+      },
+      {
+        "command": "opencodeUI.fixProblems",
+        "title": "OpenCode UI: Fix File Problems"
       }
-    ]
+    ],
+    "submenus": [
+      {
+        "id": "opencodeUI.editor",
+        "label": "OpenCode UI"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "submenu": "opencodeUI.editor",
+          "when": "editorTextFocus",
+          "group": "1_modification@20"
+        }
+      ],
+      "opencodeUI.editor": [
+        {
+          "command": "opencodeUI.explainSelection",
+          "when": "editorHasSelection",
+          "group": "1_selection@1"
+        },
+        {
+          "command": "opencodeUI.generateSelectionTests",
+          "when": "editorHasSelection",
+          "group": "1_selection@2"
+        },
+        {
+          "command": "opencodeUI.fixProblems",
+          "group": "2_problems"
+        }
+      ]
+    }
   },
   "scripts": {
     "clean:webview": "node -e \"const fs=require('fs');const path=require('path');const dir='media';if(fs.existsSync(dir)){for(const name of fs.readdirSync(dir)){if(/^index-.*\\.(js|css)$/.test(name)){fs.rmSync(path.join(dir,name),{force:true});}}}\"",
@@ -76,11 +121,12 @@
     "build:extension": "tsc -p . && npm run vendor:runtime",
     "build": "npm run build:webview && npm run build:extension",
     "typecheck": "tsc -p . --noEmit && npm --prefix webview-ui run typecheck",
-    "lint": "biome lint --diagnostic-level=error src tests webview-ui/src",
+    "lint": "biome lint --diagnostic-level=error src tests webview-ui/src visual-tests playwright.config.ts",
     "check": "npm run lint && npm run build && npm test",
     "ci": "npm run check && npm run package",
     "watch": "tsc -w -p .",
     "test": "vitest run --dir tests",
+    "test:visual": "playwright test",
     "test:extension": "npm run build && node ./out/test/runTest.js",
     "package": "node -e \"require('fs').mkdirSync('vsix',{recursive:true})\" && vsce package --no-dependencies --ignoreFile scripts/vsce-files.txt --out vsix",
     "package:github": "node github-upload/package-github-release.js",
@@ -88,6 +134,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.5",
+    "@playwright/test": "^1.65.2",
     "@types/node": "^22.20.1",
     "@types/vscode": "^1.105.0",
     "@vscode/test-electron": "^3.1.0",

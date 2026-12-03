@@ -2,6 +2,21 @@ import { describe, expect, it } from 'vitest';
 import { isExtensionResponseMessage, isWebviewRequestMessage, type HostKind, type TranscriptPart } from '../src/shared/protocol';
 
 describe('webview request protocol guards', () => {
+  it('validates message usage without turning missing numbers into zero', () => {
+    const event = (usage: unknown) => ({
+      type: 'run.event',
+      requestId: 'usage-1',
+      ok: true,
+      payload: { revision: 1, event: { type: 'message.usage', usage } }
+    });
+    expect(isExtensionResponseMessage(event({ messageId: 'msg-1', cost: 0 }))).toBe(true);
+    expect(isExtensionResponseMessage(event({ messageId: 'msg-1', inputTokens: 100, cacheReadTokens: 20 }))).toBe(true);
+    expect(isExtensionResponseMessage(event({ messageId: '', cost: 1 }))).toBe(false);
+    expect(isExtensionResponseMessage(event({ messageId: 'msg-1', inputTokens: -1 }))).toBe(false);
+    expect(isExtensionResponseMessage(event({ messageId: 'msg-1', cost: Number.NaN }))).toBe(false);
+    expect(isExtensionResponseMessage(event({ messageId: 'msg-1', outputTokens: '100' }))).toBe(false);
+  });
+
   it('覆盖当前支持的 HostKind 协议值', () => {
     const hostKinds = [
       'local-windows',

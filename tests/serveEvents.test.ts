@@ -1012,5 +1012,59 @@ describe("run lifecycle serve event dispatch", () => {
 				},
 			},
 		});
+		expect(posted[1]).toMatchObject({
+			payload: {
+				event: {
+					type: "message.usage",
+					usage: {
+						messageId: "message-1",
+						model: "cpa/gpt-5",
+						inputTokens: 1800,
+						outputTokens: 400,
+						cacheReadTokens: 2200,
+						cacheWriteTokens: 100,
+					},
+				},
+			},
+		});
+	});
+
+	it("保留仅有费用的 assistant 用量，但不把缺失或无效输入当作零上下文", () => {
+		const posted: unknown[] = [];
+		const lifecycle = createLifecycle({ posted });
+		const streamState = createServeStreamState();
+		for (const details of [
+			{ id: "message-cost", cost: 0 },
+			{ id: "message-invalid", cost: -1, tokens: { input: Number.NaN } },
+			{ id: "message-missing", tokens: {} },
+		]) {
+			dispatchServeEvent(
+				lifecycle,
+				"request-1",
+				"session-1",
+				{
+					type: "message.updated",
+					properties: {
+						info: {
+							sessionID: "session-1",
+							role: "assistant",
+							...details,
+						},
+					},
+				},
+				streamState,
+			);
+		}
+		expect(posted).toEqual([{
+			type: "run.event",
+			requestId: "request-1",
+			ok: true,
+			payload: {
+				event: {
+					type: "message.usage",
+					usage: { messageId: "message-cost", cost: 0 },
+				},
+			},
+		}]);
 	});
 });

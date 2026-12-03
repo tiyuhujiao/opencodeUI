@@ -30,12 +30,8 @@ describe('question paging', () => {
   })
 
   it('renders only the current question with bounded previous and next controls', () => {
-    const source = readFileSync(join(process.cwd(), 'webview-ui/src/App.tsx'), 'utf8')
-    const start = source.indexOf('function QuestionBanner')
-    const end = source.indexOf('export default function App', start)
-    const banner = source.slice(start, end)
+    const banner = readFileSync(join(process.cwd(), 'webview-ui/src/components/QuestionBanner.tsx'), 'utf8')
 
-    expect(start).toBeGreaterThan(-1)
     expect(banner).toContain('const question = pending.questions[page.index]')
     expect(banner).toContain('{page.label}')
     expect(banner).toContain('disabled={!page.hasPrevious}')

@@ -42,6 +42,14 @@ jobs:
       - name: Check
         run: npm run check
 
+      - name: Install Playwright Chromium
+        if: runner.os == 'Windows'
+        run: npx playwright install chromium
+
+      - name: Visual regression tests
+        if: runner.os == 'Windows'
+        run: npm run test:visual
+
       - name: Install OpenCode on macOS
         if: runner.os == 'macOS'
         run: npm install --global opencode-ai@1.18.15

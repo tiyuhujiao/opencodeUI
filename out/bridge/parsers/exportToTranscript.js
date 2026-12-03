@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.exportToTranscript = exportToTranscript;
 exports.liveMessagesToTranscript = liveMessagesToTranscript;
 const exportJson_1 = require("./exportJson");
+const messageUsage_1 = require("../../shared/messageUsage");
 function exportToTranscript(payload) {
     return payload.messages.filter((message) => !isRecord(message.info) || message.info.type !== 'idle').map((message) => {
         const id = resolveMessageId(message.info);
@@ -10,14 +11,17 @@ function exportToTranscript(payload) {
         const completed = resolveCompleted(message.info);
         const finish = resolveFinish(message.info);
         const contextUsage = resolveContextUsage(message.info);
+        const role = resolveRole(message.info);
+        const messageUsage = role === 'assistant' ? (0, messageUsage_1.readMessageUsage)(message.info, id) : undefined;
         return {
             ...(id ? { id } : {}),
             ...(created !== undefined ? { created } : {}),
             ...(completed !== undefined ? { completed } : {}),
             ...(finish ? { finish } : {}),
-            role: resolveRole(message.info),
+            role,
             parts: message.parts.map((part) => mapPart(part, id)),
-            ...(contextUsage ? { contextUsage } : {})
+            ...(contextUsage ? { contextUsage } : {}),
+            ...(messageUsage ? { messageUsage: [messageUsage] } : {})
         };
     });
 }

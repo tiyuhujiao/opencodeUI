@@ -574,15 +574,16 @@ describe('provider settings config service', () => {
     expect((((parse(saved.raw) as Record<string, unknown>).provider as Record<string, unknown>)['keep-me'])).toEqual({ name: 'Keep' })
   })
 
-  it('prefers an existing opencode.json and supports an explicit OPENCODE_CONFIG path', async () => {
+  it('prefers an existing opencode.jsonc and supports an existing explicit OPENCODE_CONFIG path', async () => {
     const home = await createTempDirectory()
     const directory = path.join(home, '.config', 'opencode')
     await fs.promises.mkdir(directory, { recursive: true })
     await writeFile(path.join(directory, 'opencode.json'), '{}', 'utf8')
     await writeFile(path.join(directory, 'opencode.jsonc'), '{}', 'utf8')
-    expect(resolveProviderConfigTarget('global', { homeDir: home, env: {} }).path).toBe(path.join(directory, 'opencode.json'))
+    expect(resolveProviderConfigTarget('global', { homeDir: home, env: {} }).path).toBe(path.join(directory, 'opencode.jsonc'))
 
     const explicit = path.join(home, 'custom.jsonc')
+    await writeFile(explicit, '{}', 'utf8')
     const target = resolveProviderConfigTarget('global', { homeDir: home, env: { OPENCODE_CONFIG: explicit } })
     expect(target.path).toBe(explicit)
     expect(target.customConfigPath).toBe(explicit)

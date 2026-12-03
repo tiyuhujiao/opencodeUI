@@ -33,17 +33,13 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.SidebarProvider = void 0;
-exports.summarizeSessionTitle = summarizeSessionTitle;
-exports.buildWorkspaceSearchGlobs = buildWorkspaceSearchGlobs;
-exports.buildPromptParts = buildPromptParts;
-exports.normalizePromptFilePath = normalizePromptFilePath;
-exports.detectImageMimeType = detectImageMimeType;
+exports.SidebarProvider = exports.summarizeSessionTitle = exports.normalizePromptFilePath = exports.detectImageMimeType = exports.buildWorkspaceSearchGlobs = exports.buildPromptParts = void 0;
 const vscode = __importStar(require("vscode"));
 const node_os_1 = require("node:os");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
-const node_url_1 = require("node:url");
+const planWorkflow_1 = require("../planWorkflow");
+const plans_1 = require("../shared/plans");
 const opencodeCli_1 = require("../bridge/opencodeCli");
 const serveManager_1 = require("../bridge/serveManager");
 const opencodeServeClient_1 = require("../bridge/opencodeServeClient");
@@ -52,29 +48,36 @@ const opencodeCompatibility_1 = require("../bridge/opencodeCompatibility");
 const diagnostics_1 = require("../diagnostics");
 const parsers_1 = require("../bridge/parsers");
 const protocol_1 = require("../shared/protocol");
-const search_1 = require("../shared/search");
 const runTranscript_1 = require("../shared/runTranscript");
 const agentSummary_1 = require("../shared/agentSummary");
+const resourceConfiguration_1 = require("../resourceConfiguration");
 const runLifecycle_1 = require("./runLifecycle");
+const sessionTitle_1 = require("./sessionTitle");
+const sessionHistory_1 = require("./sessionHistory");
+const sessionSearch_1 = require("./sessionSearch");
 const promptQueue_1 = require("./promptQueue");
 const sessionMarkdown_1 = require("../sessionMarkdown");
 const providerSettings_1 = require("../providerSettings");
-const providerUpstreamModels_1 = require("../providerUpstreamModels");
 const providerCatalog_1 = require("../providerCatalog");
-const SESSION_EXPORT_CACHE_TTL_MS = 8000;
-const EMPTY_SESSION_EXPORT_CACHE_TTL_MS = 750;
-const SESSION_SEARCH_CONCURRENCY = 6;
+const ProviderSettingsController_1 = require("./ProviderSettingsController");
+const sidebarHelpers_1 = require("./sidebarHelpers");
+var sidebarHelpers_2 = require("./sidebarHelpers");
+Object.defineProperty(exports, "buildPromptParts", { enumerable: true, get: function () { return sidebarHelpers_2.buildPromptParts; } });
+Object.defineProperty(exports, "buildWorkspaceSearchGlobs", { enumerable: true, get: function () { return sidebarHelpers_2.buildWorkspaceSearchGlobs; } });
+Object.defineProperty(exports, "detectImageMimeType", { enumerable: true, get: function () { return sidebarHelpers_2.detectImageMimeType; } });
+Object.defineProperty(exports, "normalizePromptFilePath", { enumerable: true, get: function () { return sidebarHelpers_2.normalizePromptFilePath; } });
+var sessionTitle_2 = require("./sessionTitle");
+Object.defineProperty(exports, "summarizeSessionTitle", { enumerable: true, get: function () { return sessionTitle_2.summarizeSessionTitle; } });
 const SESSION_LIST_CACHE_TTL_MS = 15000;
 const MODELS_CACHE_TTL_MS = 15 * 60000;
 const PROVIDER_SETTINGS_CATALOG_TTL_MS = 5 * 60000;
 const OPENCODE_COMPATIBILITY_CACHE_TTL_MS = 15 * 60000;
 const OPENCODE_COMPATIBILITY_FAILURE_TTL_MS = 2 * 60000;
 const HIDDEN_WEBVIEW_RETENTION_MS = 2 * 60000;
-const TEMPFILE_MAX_BYTES = 10 * 1024 * 1024;
-const TEMPFILE_MAX_BASE64_CHARS = Math.ceil(TEMPFILE_MAX_BYTES / 3) * 4 + 4;
 const TEMPFILE_TTL_MS = 30 * 60000;
 const MCP_TRANSITION_POLL_DELAYS_MS = [0, 250, 500, 750, 1000, 1500, 2000, 2500, 3000];
 const STREAM_CONNECTION_TIMEOUT_MS = 10000;
+const PLAN_RUNS_WORKSPACE_KEY = "opencodeUI.planRuns";
 class EmittedRunError extends Error {
     constructor(message) {
         super(message);
@@ -93,29 +96,82 @@ class SidebarProvider {
         this.workspaceState = workspaceState;
         this.hostKind = hostKind;
         this.remoteName = remoteName;
-        this.sessionExportCache = new Map();
-        this.sessionExportInFlight = new Map();
-        this.sessionSearchMessageCache = new Map();
         this.modelsCache = new Map();
         this.modelsInFlight = new Map();
         this.tempFiles = new Map();
-        this.providerOAuthFlows = new Map();
         this.disposed = false;
+        this.editorDrafts = new Map();
+        this.resourceConfigurationSnapshots = new Map();
+        this.resourceConfigurationListGenerations = new Map();
+        this.resourceConfigurationMutationPending = false;
+        this.planMutationPending = false;
+        this.planEditorLifetimes = new Map();
+        this.planRunRecords = new Map();
+        this.planRunPersistence = Promise.resolve();
         this.serveClient = new opencodeServeClient_1.OpencodeServeClient({
             ensureRuntime: (cwd) => (0, serveManager_1.ensureServeRunning)(cwd),
             getDefaultCwd: () => this.getDefaultCwd(),
         });
-        this.inlineDiff = inlineDiff ?? createInactiveInlineDiffController();
+        this.providerSettingsController = new ProviderSettingsController_1.ProviderSettingsController({
+            getDefaultCwd: () => this.getDefaultCwd(),
+            isDisposed: () => this.disposed,
+            isV2Runtime: (cwd) => this.isV2Runtime(cwd),
+            getRuntime: (cwd) => this.serveClient.getRuntime(cwd),
+            requestServeJson: (pathname, options) => this.requestServeJson(pathname, options),
+            requestServeNoContent: (pathname, options) => this.requestServeNoContent(pathname, options),
+            getProviderSettingsCatalog: (forceRefresh) => this.getProviderSettingsCatalog(forceRefresh),
+            loadStoredProviderCredentials: () => this.loadStoredProviderCredentials(),
+            getModelsPayload: (providerId, forceRefresh) => this.getModelsPayload(providerId, forceRefresh),
+            getAllModelsPayload: (forceRefresh) => this.getAllModelsPayload(forceRefresh),
+            syncProviderCredential: (draft) => this.syncProviderCredential(draft),
+            invalidateProviderCaches: () => this.invalidateProviderCaches(),
+            reloadServeConfiguration: () => this.reloadServeConfiguration(),
+            respond: (webview, message) => this.respond(webview, message),
+            respondError: (webview, requestId, error, fallback) => this.respondError(webview, requestId, error, fallback),
+        });
+        this.providerSettingsSources = this.providerSettingsController.sources;
+        this.providerOAuthFlows = this.providerSettingsController.oauthFlows;
+        this.sessionHistory = new sessionHistory_1.SessionHistory({
+            loadExport: (sessionId) => this.exportSessionWithFallback(sessionId),
+        });
+        this.sessionSearch = new sessionSearch_1.SessionSearch({
+            loadMessages: (sessionId, signal) => this.getSessionMessagesForRead(sessionId, signal),
+            loadRevert: async (sessionId, signal) => (await this.getSessionInfoForRead(sessionId, signal)).revert ?? undefined,
+            warn: diagnostics_1.logWarn,
+        });
+        this.inlineDiff = inlineDiff ?? (0, sidebarHelpers_1.createInactiveInlineDiffController)();
         this.inlineDiffStateSubscription = this.inlineDiff.onDidChange((snapshot) => this.postInlineDiffState(snapshot));
+        this.planWorkflow = new planWorkflow_1.PlanWorkflow({
+            workspaceFolder: () => this.getPlanWorkspaceFolder(),
+            canCreate: () => !this.disposed && this.isSupportedHost() && vscode.workspace.isTrusted === true,
+            readSource: (sessionId, messageId) => this.readVerifiedPlanSource(sessionId, messageId),
+            readBuffer: (filePath) => this.readPlanEditorBuffer(filePath),
+            validateOptions: (options, plan) => this.validatePlanExecutionOptions(options, plan),
+        });
+        const stored = this.workspaceState.get(PLAN_RUNS_WORKSPACE_KEY);
+        if (stored && typeof stored === "object") {
+            for (const [id, record] of Object.entries(stored).slice(-200)) {
+                if ((0, plans_1.isPlanRunRecord)(record))
+                    this.planRunRecords.set(id, { ...record });
+            }
+        }
     }
     dispose() {
         this.disposed = true;
-        for (const flow of this.providerOAuthFlows.values())
-            flow.controller.abort();
-        this.providerOAuthFlows.clear();
+        this.editorDrafts.clear();
+        this.editorDraftWebview = undefined;
+        this.resourceConfigurationSnapshots.clear();
+        this.resourceConfigurationListGenerations.clear();
+        this.planWorkflow.dispose();
+        this.planEditorTabSubscription?.dispose();
+        this.planEditorLifetimes.clear();
+        this.runStartReservation?.controller.abort();
+        this.runStartReservation = undefined;
+        this.providerSettingsController.dispose();
         this.serveClient.dispose();
         this.activeSessionSearchController?.abort();
         this.activeSessionSearchController = undefined;
+        this.sessionSearch.clear();
         this.cancelHiddenViewExpiry();
         this.expiredHiddenView = undefined;
         this.inlineDiffStateSubscription.dispose();
@@ -163,10 +219,10 @@ class SidebarProvider {
             return directPath;
         }
         const trimmed = filePath.trim();
-        if (!isBareWorkspaceFilename(trimmed)) {
+        if (!(0, sidebarHelpers_1.isBareWorkspaceFilename)(trimmed)) {
             return directPath;
         }
-        const matches = await vscode.workspace.findFiles(`**/${escapeGlobSegment(trimmed)}`, undefined, 21);
+        const matches = await vscode.workspace.findFiles(`**/${(0, sidebarHelpers_1.escapeGlobSegment)(trimmed)}`, undefined, 21);
         const workspaceMatches = matches.filter((uri) => vscode.workspace.getWorkspaceFolder(uri));
         if (workspaceMatches.length === 0) {
             throw new Error(`工作区中找不到文件：${trimmed}`);
@@ -202,6 +258,7 @@ class SidebarProvider {
     }
     resolveWebviewView(webviewView) {
         this.cancelHiddenViewExpiry();
+        this.editorDraftWebview = undefined;
         this.view = webviewView;
         this.runEventWebview = undefined;
         this.expiredHiddenView = undefined;
@@ -227,6 +284,7 @@ class SidebarProvider {
             if (this.expiredHiddenView === webviewView) {
                 this.expiredHiddenView = undefined;
                 this.runEventWebview = undefined;
+                this.editorDraftWebview = undefined;
                 webviewView.webview.html = this.getHtml(webviewView.webview);
                 return;
             }
@@ -234,6 +292,8 @@ class SidebarProvider {
             this.postRunSnapshot(webviewView.webview);
         });
         webviewView.onDidDispose(() => {
+            if (this.editorDraftWebview === webviewView.webview)
+                this.editorDraftWebview = undefined;
             visibilityDisposable?.dispose();
             if (this.view === webviewView) {
                 this.cancelHiddenViewExpiry();
@@ -246,8 +306,27 @@ class SidebarProvider {
         });
         webviewView.webview.html = this.getHtml(webviewView.webview);
     }
+    async composeEditorTask(draft) {
+        if (this.disposed)
+            return;
+        if (this.editorDrafts.size >= 10) {
+            throw new Error("OpenCode UI has too many pending drafts. / 待接收草稿过多，请先打开侧栏。");
+        }
+        this.editorDrafts.set(`editor-draft-${this.getNonce()}`, draft);
+        await vscode.commands.executeCommand("workbench.view.extension.opencodeUI");
+        this.view?.show?.(false);
+        if (this.editorDraftWebview && this.editorDraftWebview === this.view?.webview) {
+            this.postEditorDrafts(this.editorDraftWebview);
+        }
+    }
+    postEditorDrafts(webview) {
+        for (const [requestId, payload] of this.editorDrafts) {
+            this.respond(webview, { type: "composer.draft", requestId, ok: true, payload });
+        }
+    }
     refresh() {
         if (this.view) {
+            this.editorDraftWebview = undefined;
             this.cancelHiddenViewExpiry();
             this.expiredHiddenView = undefined;
             this.runEventWebview = undefined;
@@ -265,6 +344,7 @@ class SidebarProvider {
                 return;
             }
             this.expiredHiddenView = webviewView;
+            this.editorDraftWebview = undefined;
             if (this.runEventWebview === webviewView.webview) {
                 this.runEventWebview = undefined;
             }
@@ -285,8 +365,8 @@ class SidebarProvider {
     clearHiddenViewCaches() {
         this.activeSessionSearchController?.abort();
         this.activeSessionSearchController = undefined;
-        this.sessionExportCache.clear();
-        this.sessionSearchMessageCache.clear();
+        this.sessionHistory.clear();
+        this.sessionSearch.clear();
         this.sessionListCache = undefined;
         this.modelsCache.clear();
         this.providerSettingsCatalogCache = undefined;
@@ -328,6 +408,10 @@ class SidebarProvider {
                 return;
             }
             switch (message.type) {
+                case "composer.draft.ack":
+                    if (webview === this.view?.webview)
+                        this.editorDrafts.delete(message.requestId);
+                    return;
                 case "webview.ready": {
                     void this.handleWebviewReadyRequest(webview, message.requestId, message.payload?.selectedSessionId);
                     return;
@@ -399,22 +483,22 @@ class SidebarProvider {
                     void this.handleModelsListByProviderRequest(webview, message.requestId, message.payload.providerId, message.payload.forceRefresh === true);
                     return;
                 case "provider.settings.get":
-                    void this.handleProviderSettingsGetRequest(webview, message.requestId, message.payload.scope, message.payload.forceRefresh === true);
+                    void this.handleProviderSettingsGetRequest(webview, message.requestId, message.payload.scope, message.payload.forceRefresh === true, message.payload.sourceId);
                     return;
                 case "provider.settings.models":
                     void this.handleProviderSettingsModelsRequest(webview, message.requestId, message.payload.providerId, message.payload.forceRefresh === true);
                     return;
                 case "provider.settings.upstreamModels":
-                    void this.handleProviderSettingsUpstreamModelsRequest(webview, message.requestId, message.payload.scope, message.payload.draft, message.payload.endpoint);
+                    void this.handleProviderSettingsUpstreamModelsRequest(webview, message.requestId, message.payload.scope, message.payload.draft, message.payload.endpoint, message.payload.sourceId);
                     return;
                 case "provider.settings.save":
-                    void this.handleProviderSettingsSaveRequest(webview, message.requestId, message.payload.scope, message.payload.revision, message.payload.draft);
+                    void this.handleProviderSettingsSaveRequest(webview, message.requestId, message.payload.scope, message.payload.revision, message.payload.draft, message.payload.sourceId);
                     return;
                 case "provider.settings.delete":
-                    void this.handleProviderSettingsDeleteRequest(webview, message.requestId, message.payload.scope, message.payload.revision, message.payload.providerId);
+                    void this.handleProviderSettingsDeleteRequest(webview, message.requestId, message.payload.scope, message.payload.revision, message.payload.providerId, message.payload.sourceId);
                     return;
                 case "provider.settings.openConfig":
-                    void this.handleProviderSettingsOpenConfigRequest(webview, message.requestId, message.payload.scope);
+                    void this.handleProviderSettingsOpenConfigRequest(webview, message.requestId, message.payload.scope, message.payload.sourceId);
                     return;
                 case "provider.auth.api":
                     void this.handleProviderAuthApiRequest(webview, message.requestId, message.payload.providerId, message.payload.key, message.payload.metadata);
@@ -439,6 +523,36 @@ class SidebarProvider {
                     return;
                 case "composer.resources.list":
                     void this.handleComposerResourcesListRequest(webview, message.requestId);
+                    return;
+                case "plans.list":
+                    void this.handlePlansListRequest(webview, message.requestId);
+                    return;
+                case "plans.source":
+                    void this.handlePlansSourceRequest(webview, message.requestId, message.payload.sessionId, message.payload.messageId);
+                    return;
+                case "plans.create":
+                    void this.handlePlansCreateRequest(webview, message.requestId, message.payload.sourceId, message.payload.title);
+                    return;
+                case "plans.open":
+                    void this.handlePlansOpenRequest(webview, message.requestId, message.payload.id);
+                    return;
+                case "plans.prepare":
+                    void this.handlePlansPrepareRequest(webview, message.requestId, message.payload.id, message.payload.options);
+                    return;
+                case "plans.execute":
+                    void this.handlePlansExecuteRequest(webview, message.requestId, message.payload.preparationId);
+                    return;
+                case "resources.config.list":
+                    void this.handleResourceConfigurationListRequest(webview, message.requestId, message.payload.kind);
+                    return;
+                case "resources.config.open":
+                    void this.handleResourceConfigurationOpenRequest(webview, message.requestId, message.payload.kind, message.payload.sourceId, message.payload.line, message.payload.column);
+                    return;
+                case "resources.config.create":
+                    void this.handleResourceConfigurationCreateRequest(webview, message.requestId, message.payload.kind, message.payload.scope, message.payload.name, message.payload.mode);
+                    return;
+                case "resources.config.validate":
+                    void this.handleResourceConfigurationValidateRequest(webview, message.requestId, message.payload.kind, message.payload.sourceId);
                     return;
                 case "mcp.setEnabled":
                     void this.handleMcpSetEnabledRequest(webview, message.requestId, message.payload.name, message.payload.enabled);
@@ -478,6 +592,10 @@ class SidebarProvider {
         }
     }
     async handleWebviewReadyRequest(webview, requestId, selectedSessionId) {
+        if (this.view?.webview === webview) {
+            this.editorDraftWebview = webview;
+            this.postEditorDrafts(webview);
+        }
         const lastSelectedModel = this.workspaceState.get(SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_MODEL);
         const lastSelectedAgent = this.workspaceState.get(SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_AGENT);
         let opencode;
@@ -558,8 +676,14 @@ class SidebarProvider {
                 ...(message.contextUsage
                     ? { contextUsage: { ...message.contextUsage } }
                     : {}),
+                ...(message.messageUsage
+                    ? { messageUsage: message.messageUsage.map((usage) => ({ ...usage })) }
+                    : {}),
             })),
             assistantIndex: run.recoveryAssistantIndex,
+            ...(run.planExecution ? { planExecution: {
+                    ...run.planExecution, options: { ...run.planExecution.options },
+                } } : {}),
             ...(run.pendingPermission
                 ? {
                     pendingPermission: {
@@ -584,11 +708,17 @@ class SidebarProvider {
     cloneTerminalRunSnapshot(snapshot) {
         return {
             ...snapshot,
+            ...(snapshot.planExecution ? { planExecution: {
+                    ...snapshot.planExecution, options: { ...snapshot.planExecution.options },
+                } } : {}),
             transcript: snapshot.transcript.map((message) => ({
                 ...message,
                 parts: message.parts.map((part) => ({ ...part })),
                 ...(message.contextUsage
                     ? { contextUsage: { ...message.contextUsage } }
+                    : {}),
+                ...(message.messageUsage
+                    ? { messageUsage: message.messageUsage.map((usage) => ({ ...usage })) }
                     : {}),
             })),
         };
@@ -631,12 +761,8 @@ class SidebarProvider {
             const sessions = await this.getSessionListForCurrentScopes();
             const sortedSessions = (0, parsers_1.sortSessionsByUpdatedDesc)(sessions);
             const listedSessionIds = new Set(sortedSessions.map((session) => session.id));
-            for (const sessionId of this.sessionSearchMessageCache.keys()) {
-                if (!listedSessionIds.has(sessionId)) {
-                    this.sessionSearchMessageCache.delete(sessionId);
-                }
-            }
-            const hits = await this.loadSessionSearchHits(sortedSessions, normalizedQuery, signal);
+            this.sessionSearch.retainSessions(listedSessionIds);
+            const hits = await this.sessionSearch.search(sortedSessions, normalizedQuery, signal);
             if (signal.aborted) {
                 return;
             }
@@ -659,81 +785,6 @@ class SidebarProvider {
             }
         }
     }
-    async loadSessionSearchHits(sessions, query, signal) {
-        const results = new Array(sessions.length);
-        let nextIndex = 0;
-        const worker = async () => {
-            while (!signal.aborted) {
-                const index = nextIndex++;
-                const session = sessions[index];
-                if (!session) {
-                    return;
-                }
-                results[index] = await this.searchSessionMessages(session, query, signal);
-            }
-        };
-        await Promise.all(Array.from({ length: Math.min(SESSION_SEARCH_CONCURRENCY, sessions.length) }, () => worker()));
-        return signal.aborted
-            ? []
-            : results.flatMap((result) => result ?? []).slice(0, 5000);
-    }
-    async searchSessionMessages(session, query, signal) {
-        if (signal.aborted) {
-            return [];
-        }
-        try {
-            const cachedMessages = await this.getSessionSearchMessages(session, signal);
-            let messages = cachedMessages.transcript;
-            let matches = (0, search_1.findTranscriptMatches)(messages, query, {}, 5000);
-            if (matches.length === 0) {
-                return [];
-            }
-            // Reverted sessions need their visibility boundary applied, but fetching
-            // session info only for probable hits avoids one request per session.
-            try {
-                const sessionInfo = await this.getSessionInfoForRead(session.id, signal);
-                if (sessionInfo.revert?.messageID) {
-                    messages = (0, parsers_1.exportToTranscript)({
-                        info: undefined,
-                        messages: applyRevertToExportMessages(cachedMessages.records, sessionInfo.revert),
-                    });
-                    matches = (0, search_1.findTranscriptMatches)(messages, query, {}, 5000);
-                }
-            }
-            catch (error) {
-                if (signal.aborted) {
-                    throw error;
-                }
-                (0, diagnostics_1.logWarn)(`Using unreverted session search messages ${session.id}: ${error instanceof Error ? error.message : String(error)}`);
-            }
-            return matches.flatMap((match) => {
-                const message = messages[match.messageIndex];
-                if (!message) {
-                    return [];
-                }
-                const text = (0, search_1.getSearchableMessageText)(message);
-                const snippet = (0, search_1.createSearchSnippetParts)(text, match.start, match.end);
-                return [{
-                        sessionId: session.id,
-                        title: session.title,
-                        updated: session.updated,
-                        messageIndex: match.messageIndex,
-                        ...(match.messageId ? { messageId: match.messageId } : {}),
-                        role: match.role,
-                        occurrence: match.messageOccurrence,
-                        snippet: snippet.text,
-                        snippetMatch: { start: snippet.matchStart, end: snippet.matchEnd },
-                    }];
-            });
-        }
-        catch (error) {
-            if (signal.aborted) {
-                throw error;
-            }
-            (0, diagnostics_1.logWarn)(`Skipping session search messages ${session.id}: ${error instanceof Error ? error.message : String(error)}`);
-            return [];
-        }
-    }
     async getSessionListForCurrentScopes(forceRefresh = false) {
         const cwd = this.getDefaultCwd();
         const cached = this.sessionListCache;
@@ -743,7 +794,7 @@ class SidebarProvider {
         if (await this.isV2Runtime(cwd)) {
             const rawSessions = await this.requestServeJson("/session");
             const allSessions = Array.isArray(rawSessions)
-                ? rawSessions.flatMap(readSessionListItem)
+                ? rawSessions.flatMap(sidebarHelpers_1.readSessionListItem)
                 : [];
             const sessions = cwd
                 ? (0, parsers_1.filterSessionsByDirectory)(allSessions, cwd)
@@ -786,10 +837,10 @@ class SidebarProvider {
     async handleSessionExportRequest(webview, requestId, sessionId) {
         try {
             const [cachedExport, sessionInfo] = await Promise.all([
-                this.getSessionExportData(sessionId),
+                this.sessionHistory.getExportData(sessionId),
                 this.getSessionInfoForRead(sessionId),
             ]);
-            const messages = this.getTranscriptFromSessionExport(cachedExport, sessionInfo);
+            const messages = this.sessionHistory.getTranscript(cachedExport, sessionInfo);
             this.respond(webview, {
                 type: "session.export.response",
                 requestId,
@@ -804,7 +855,7 @@ class SidebarProvider {
     async handleSessionMarkdownExportRequest(webview, requestId, payload) {
         try {
             const [cachedExport, sessionInfo, providerCatalog] = await Promise.all([
-                this.getSessionExportData(payload.sessionId),
+                this.sessionHistory.getExportData(payload.sessionId),
                 this.getSessionInfoForRead(payload.sessionId),
                 this.getProviderSettingsCatalog(false).catch(() => undefined),
             ]);
@@ -896,10 +947,10 @@ class SidebarProvider {
     async handleSessionTimelineRequest(webview, requestId, sessionId) {
         try {
             const [cachedExport, sessionInfo] = await Promise.all([
-                this.getSessionExportData(sessionId),
+                this.sessionHistory.getExportData(sessionId),
                 this.getSessionInfoForRead(sessionId),
             ]);
-            const items = this.getTimelineItemsFromSessionExport(cachedExport);
+            const items = this.sessionHistory.getTimelineItems(cachedExport);
             const revertMessageId = typeof sessionInfo.revert?.messageID === "string"
                 ? sessionInfo.revert.messageID
                 : undefined;
@@ -1069,15 +1120,15 @@ class SidebarProvider {
     }
     async handleTempfileWriteRequest(webview, requestId, fileName, bytesBase64, mimeType) {
         try {
-            const bytes = decodeTempfileImage(bytesBase64);
-            const detectedMime = detectImageMimeType(bytes);
+            const bytes = (0, sidebarHelpers_1.decodeTempfileImage)(bytesBase64);
+            const detectedMime = (0, sidebarHelpers_1.detectImageMimeType)(bytes);
             if (!detectedMime) {
                 throw new Error("仅支持 PNG、JPEG、GIF 或 WebP 图片。");
             }
-            if (!isCompatibleImageMime(mimeType, detectedMime)) {
+            if (!(0, sidebarHelpers_1.isCompatibleImageMime)(mimeType, detectedMime)) {
                 throw new Error(`图片类型不匹配（声明=${mimeType ?? "unknown"}，实际=${detectedMime}）。`);
             }
-            const safeName = sanitizeTempfileName(fileName, detectedMime);
+            const safeName = (0, sidebarHelpers_1.sanitizeTempfileName)(fileName, detectedMime);
             const dir = fs.mkdtempSync(path.join((0, node_os_1.tmpdir)(), "opencode-ui-image-"));
             const outPath = path.join(dir, safeName);
             fs.writeFileSync(outPath, bytes, { mode: 0o600 });
@@ -1320,8 +1371,8 @@ class SidebarProvider {
             const authProviders = authResult.status === "fulfilled" ? authResult.value : [];
             const configuredLabels = this.readConfiguredProviderLabels();
             const providerIds = modelsResult.status === "fulfilled"
-                ? uniqueProviderIds(modelsResult.value.map((entry) => entry.providerID))
-                : uniqueProviderIds([
+                ? (0, sidebarHelpers_1.uniqueProviderIds)(modelsResult.value.map((entry) => entry.providerID))
+                : (0, sidebarHelpers_1.uniqueProviderIds)([
                     ...authProviders.map((entry) => entry.id),
                     ...configuredLabels.keys(),
                 ]);
@@ -1354,377 +1405,62 @@ class SidebarProvider {
             this.respondError(webview, requestId, error, `获取 models 失败（provider=${providerId}）。`);
         }
     }
-    async handleProviderSettingsGetRequest(webview, requestId, scope, forceRefresh) {
-        try {
-            const snapshot = await this.buildProviderSettingsSnapshot(scope, forceRefresh);
-            this.respond(webview, {
-                type: "provider.settings.get.response",
-                requestId,
-                ok: true,
-                payload: snapshot,
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "读取 provider 配置失败。");
-        }
+    async handleProviderSettingsGetRequest(webview, requestId, scope, forceRefresh, sourceId) {
+        return this.providerSettingsController.handleProviderSettingsGetRequest(webview, requestId, scope, forceRefresh, sourceId);
     }
     async handleProviderSettingsModelsRequest(webview, requestId, providerId, forceRefresh) {
-        try {
-            const catalog = await this.getProviderSettingsCatalog(forceRefresh);
-            this.respond(webview, {
-                type: "provider.settings.models.response",
-                requestId,
-                ok: true,
-                payload: {
-                    providerId,
-                    models: catalog.modelsByProvider.get(providerId) ?? [],
-                },
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "读取 provider 模型目录失败。");
-        }
+        return this.providerSettingsController.handleProviderSettingsModelsRequest(webview, requestId, providerId, forceRefresh);
     }
-    async handleProviderSettingsUpstreamModelsRequest(webview, requestId, scope, draft, endpoint) {
-        try {
-            const result = await (0, providerUpstreamModels_1.fetchProviderUpstreamModels)(scope, draft, endpoint, {
-                ...this.getProviderSettingsPathContext(),
-            });
-            this.respond(webview, {
-                type: "provider.settings.upstreamModels.response",
-                requestId,
-                ok: true,
-                payload: {
-                    providerId: draft.id,
-                    endpoint: result.endpoint,
-                    models: result.models,
-                },
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "拉取上游模型失败。");
-        }
+    async handleProviderSettingsUpstreamModelsRequest(webview, requestId, scope, draft, endpoint, sourceId) {
+        return this.providerSettingsController.handleProviderSettingsUpstreamModelsRequest(webview, requestId, scope, draft, endpoint, sourceId);
     }
-    async handleProviderSettingsSaveRequest(webview, requestId, scope, revision, draft) {
-        try {
-            await (0, providerSettings_1.saveProviderConfigDraft)(scope, revision, draft, this.getProviderSettingsPathContext(await this.isV2Runtime() ? "v2" : "v1"));
-            try {
-                await this.syncProviderCredential(draft);
-            }
-            catch (error) {
-                const detail = error instanceof Error ? error.message : String(error);
-                throw new Error(`配置文件已保存，但 credential 更新失败：${detail}`);
-            }
-            try {
-                await this.reloadServeConfiguration();
-            }
-            catch (error) {
-                const detail = error instanceof Error ? error.message : String(error);
-                throw new Error(`配置文件已保存，但 OpenCode 重新载入配置失败：${detail}`);
-            }
-            this.invalidateProviderCaches();
-            const snapshot = await this.buildProviderSettingsSnapshot(scope, true);
-            this.respond(webview, {
-                type: "provider.settings.save.response",
-                requestId,
-                ok: true,
-                payload: snapshot,
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "保存 provider 配置失败。");
-        }
+    async handleProviderSettingsSaveRequest(webview, requestId, scope, revision, draft, sourceId) {
+        return this.providerSettingsController.handleProviderSettingsSaveRequest(webview, requestId, scope, revision, draft, sourceId);
     }
-    async handleProviderSettingsDeleteRequest(webview, requestId, scope, revision, providerId) {
-        try {
-            await (0, providerSettings_1.deleteProviderConfigDraft)(scope, revision, providerId, this.getProviderSettingsPathContext(await this.isV2Runtime() ? "v2" : "v1"));
-            await this.reloadServeConfiguration();
-            this.invalidateProviderCaches();
-            const snapshot = await this.buildProviderSettingsSnapshot(scope, true);
-            this.respond(webview, {
-                type: "provider.settings.delete.response",
-                requestId,
-                ok: true,
-                payload: snapshot,
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "删除 provider 配置失败。");
-        }
+    async handleProviderSettingsDeleteRequest(webview, requestId, scope, revision, providerId, sourceId) {
+        return this.providerSettingsController.handleProviderSettingsDeleteRequest(webview, requestId, scope, revision, providerId, sourceId);
     }
-    async handleProviderSettingsOpenConfigRequest(webview, requestId, scope) {
-        try {
-            const document = await (0, providerSettings_1.ensureProviderConfigFile)(scope, this.getProviderSettingsPathContext());
-            const textDocument = await vscode.workspace.openTextDocument(vscode.Uri.file(document.path));
-            await vscode.window.showTextDocument(textDocument, {
-                preview: false,
-                preserveFocus: false,
-            });
-            this.respond(webview, {
-                type: "provider.settings.openConfig.response",
-                requestId,
-                ok: true,
-                payload: { scope, path: document.path },
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "打开 provider 配置失败。");
-        }
+    async handleProviderSettingsOpenConfigRequest(webview, requestId, scope, sourceId) {
+        return this.providerSettingsController.handleProviderSettingsOpenConfigRequest(webview, requestId, scope, sourceId);
     }
     async handleProviderAuthApiRequest(webview, requestId, providerId, key, metadata) {
-        try {
-            const body = {
-                type: "api",
-                key,
-                ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
-            };
-            await this.requestServeNoContent(`/auth/${encodeURIComponent(providerId)}`, {
-                method: "PUT",
-                body: JSON.stringify(body),
-                includeCwd: false,
-            });
-            this.invalidateProviderCaches();
-            this.respond(webview, {
-                type: "provider.auth.api.response",
-                requestId,
-                ok: true,
-                payload: { providerId },
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "保存 Provider API key 失败。");
-        }
+        return this.providerSettingsController.handleProviderAuthApiRequest(webview, requestId, providerId, key, metadata);
     }
     async handleProviderAuthOAuthAuthorizeRequest(webview, requestId, providerId, method, inputs, flowId = requestId) {
-        if (this.disposed)
-            return;
-        const previous = this.providerOAuthFlows.get(flowId);
-        if (previous) {
-            void this.cancelProviderOAuthFlow(previous).catch((error) => (0, diagnostics_1.logWarn)(`取消旧 Provider OAuth 登录失败：${error instanceof Error ? error.message : String(error)}`));
-        }
-        const flow = {
-            flowId, providerId, method, webview,
-            controller: new AbortController(), cwd: this.getDefaultCwd() ?? "",
-        };
-        this.providerOAuthFlows.set(flowId, flow);
-        try {
-            flow.endpoint = await (0, serveManager_1.ensureServeRunning)(flow.cwd || undefined);
-            if (!this.isCurrentProviderOAuthFlow(flow))
-                return;
-            const authorization = await this.requestServeJson(`/provider/${encodeURIComponent(providerId)}/oauth/authorize`, {
-                method: "POST",
-                body: JSON.stringify({ method, inputs }),
-                cwd: flow.cwd,
-                endpoint: flow.endpoint,
-                signal: flow.controller.signal,
-            });
-            if (!authorization) {
-                throw new Error("OpenCode 未返回 OAuth 授权信息。");
-            }
-            flow.authorization = authorization;
-            if (!this.isCurrentProviderOAuthFlow(flow)) {
-                await this.cancelProviderOAuthFlow(flow);
-                return;
-            }
-            await this.openProviderAuthUrl(authorization.url);
-            if (!this.isCurrentProviderOAuthFlow(flow))
-                return;
-            this.respond(webview, {
-                type: "provider.auth.oauth.authorize.response",
-                requestId,
-                ok: true,
-                payload: { providerId, method, authorization, flowId },
-            });
-        }
-        catch (error) {
-            const active = this.isCurrentProviderOAuthFlow(flow);
-            await this.cancelProviderOAuthFlow(flow).catch((cleanupError) => (0, diagnostics_1.logWarn)(`清理 Provider OAuth 登录失败：${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`));
-            if (!active)
-                return;
-            this.respondError(webview, requestId, error, "启动 Provider OAuth 登录失败。");
-        }
+        return this.providerSettingsController.handleProviderAuthOAuthAuthorizeRequest(webview, requestId, providerId, method, inputs, flowId);
     }
     async handleProviderAuthOAuthCallbackRequest(webview, requestId, providerId, method, code, flowId, attemptID) {
-        let flow;
-        try {
-            flow = this.findProviderOAuthFlow(webview, providerId, method, flowId, attemptID);
-            if (!flow || !flow.authorization || !this.isCurrentProviderOAuthFlow(flow)) {
-                throw new Error("Provider OAuth 登录已结束，请重新启动授权。");
-            }
-            const authorization = flow.authorization;
-            await this.requestServeJson(`/provider/${encodeURIComponent(providerId)}/oauth/callback`, {
-                method: "POST",
-                body: JSON.stringify({ method, ...(code ? { code } : {}),
-                    ...(authorization.attemptID ? { attemptID: authorization.attemptID } : {}) }),
-                cwd: flow.cwd,
-                endpoint: flow.endpoint,
-                signal: flow.controller.signal,
-            });
-            if (!this.isCurrentProviderOAuthFlow(flow))
-                return;
-            this.providerOAuthFlows.delete(flow.flowId);
-            this.invalidateProviderCaches();
-            this.respond(webview, {
-                type: "provider.auth.oauth.callback.response",
-                requestId,
-                ok: true,
-                payload: { providerId, flowId: flow.flowId, attemptID: authorization.attemptID },
-            });
-        }
-        catch (error) {
-            if (flow) {
-                const active = this.isCurrentProviderOAuthFlow(flow);
-                await this.cancelProviderOAuthFlow(flow).catch((cleanupError) => (0, diagnostics_1.logWarn)(`清理 Provider OAuth 登录失败：${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`));
-                if (!active)
-                    return;
-            }
-            if (this.disposed)
-                return;
-            this.respondError(webview, requestId, error, "完成 Provider OAuth 登录失败。");
-        }
+        return this.providerSettingsController.handleProviderAuthOAuthCallbackRequest(webview, requestId, providerId, method, code, flowId, attemptID);
     }
     isCurrentProviderOAuthFlow(flow) {
-        return !this.disposed && !flow.controller.signal.aborted
-            && this.providerOAuthFlows.get(flow.flowId) === flow;
+        return this.providerSettingsController.isCurrentProviderOAuthFlow(flow);
     }
     findProviderOAuthFlow(webview, providerId, method, flowId, attemptID) {
-        const flows = flowId ? [this.providerOAuthFlows.get(flowId)] : [...this.providerOAuthFlows.values()];
-        const matches = flows.filter((flow) => flow !== undefined
-            && flow.webview === webview && flow.providerId === providerId && flow.method === method
-            && (!attemptID || flow.authorization?.attemptID === attemptID));
-        return matches.length === 1 ? matches[0] : undefined;
+        return this.providerSettingsController.findProviderOAuthFlow(webview, providerId, method, flowId, attemptID);
     }
     async cancelProviderOAuthFlow(flow) {
-        flow.controller.abort();
-        if (this.providerOAuthFlows.get(flow.flowId) === flow)
-            this.providerOAuthFlows.delete(flow.flowId);
-        if (flow.endpoint?.apiVersion === "v2" && flow.authorization?.attemptID) {
-            await this.requestServeJson(`/provider/${encodeURIComponent(flow.providerId)}/oauth/cancel`, {
-                method: "POST", cwd: flow.cwd, endpoint: flow.endpoint,
-                signal: AbortSignal.timeout(6000),
-                body: JSON.stringify({ method: flow.method, attemptID: flow.authorization.attemptID }),
-            });
-        }
+        return this.providerSettingsController.cancelProviderOAuthFlow(flow);
     }
     async handleProviderAuthOAuthCancelRequest(webview, requestId, providerId, method, flowId, attemptID) {
-        try {
-            const flow = this.findProviderOAuthFlow(webview, providerId, method, flowId, attemptID);
-            if (!flow && this.providerOAuthFlows.has(flowId)) {
-                throw new Error("Provider OAuth 登录标识不匹配。");
-            }
-            if (flow)
-                await this.cancelProviderOAuthFlow(flow);
-            if (this.disposed)
-                return;
-            this.respond(webview, {
-                type: "provider.auth.oauth.cancel.response", requestId, ok: true,
-                payload: { providerId, flowId },
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "取消 Provider OAuth 登录失败。");
-        }
+        return this.providerSettingsController.handleProviderAuthOAuthCancelRequest(webview, requestId, providerId, method, flowId, attemptID);
     }
     async handleProviderAuthDisconnectRequest(webview, requestId, providerId) {
-        try {
-            await this.requestServeNoContent(`/auth/${encodeURIComponent(providerId)}`, {
-                method: "DELETE",
-                includeCwd: false,
-            });
-            this.invalidateProviderCaches();
-            this.respond(webview, {
-                type: "provider.auth.disconnect.response",
-                requestId,
-                ok: true,
-                payload: { providerId },
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "移除 Provider 登录凭据失败。");
-        }
+        return this.providerSettingsController.handleProviderAuthDisconnectRequest(webview, requestId, providerId);
     }
     async handleProviderAuthOpenExternalRequest(webview, requestId, url) {
-        try {
-            await this.openProviderAuthUrl(url);
-            this.respond(webview, {
-                type: "provider.auth.openExternal.response",
-                requestId,
-                ok: true,
-                payload: { url },
-            });
-        }
-        catch (error) {
-            this.respondError(webview, requestId, error, "打开 Provider 授权链接失败。");
-        }
+        return this.providerSettingsController.handleProviderAuthOpenExternalRequest(webview, requestId, url);
     }
     async openProviderAuthUrl(value) {
-        let url;
-        try {
-            url = new URL(value);
-        }
-        catch {
-            throw new Error("OpenCode 返回了无效的授权链接。");
-        }
-        if (url.protocol !== "https:" && url.protocol !== "http:") {
-            throw new Error("只允许打开 HTTP 或 HTTPS 授权链接。");
-        }
-        const opened = await vscode.env.openExternal(vscode.Uri.parse(url.toString(), true));
-        if (!opened) {
-            throw new Error("系统未能打开默认浏览器。");
-        }
+        return this.providerSettingsController.openProviderAuthUrl(value);
     }
-    getProviderSettingsPathContext(configVersion) {
-        return {
-            workspaceFolder: this.getDefaultCwd(),
-            ...(configVersion ? { configVersion } : {}),
-        };
+    getProviderSettingsPathContext(configVersion, scope, sourceId) {
+        return this.providerSettingsController.getProviderSettingsPathContext(configVersion, scope, sourceId);
     }
-    async buildProviderSettingsSnapshot(scope, forceRefresh) {
-        const configVersion = await this.isV2Runtime() ? "v2" : "v1";
-        const [document, catalog, storedCredentials] = await Promise.all([
-            (0, providerSettings_1.readProviderConfigDocument)(scope, this.getProviderSettingsPathContext(configVersion)),
-            this.getProviderSettingsCatalog(forceRefresh),
-            this.loadStoredProviderCredentials(),
-        ]);
-        const providerIdentities = new Map(catalog.entries.map((entry) => [entry.id, { id: entry.id, label: entry.label }]));
-        const configuredProviders = {
-            ...(isRecord(document.config.provider)
-                ? document.config.provider
-                : {}),
-            ...(isRecord(document.config.providers)
-                ? document.config.providers
-                : {}),
-        };
-        for (const [id, value] of Object.entries(configuredProviders)) {
-            const provider = isRecord(value) ? value : undefined;
-            providerIdentities.set(id, {
-                id,
-                label: typeof provider?.name === "string" && provider.name.trim() ? provider.name : id,
-            });
-        }
-        const storedCredentialProviderIds = (0, providerCatalog_1.resolveStoredCredentialProviderIds)(storedCredentials, [...providerIdentities.values()]);
-        const storedCredentialTypes = (0, providerCatalog_1.resolveStoredCredentialTypes)(storedCredentials, [...providerIdentities.values()]);
-        const configured = (0, providerSettings_1.providerConfigToDrafts)(document.config, {
-            connectedProviderIds: catalog.connectedProviderIds,
-            storedCredentialProviderIds,
-            knownProviderIds: catalog.builtInProviderIds,
-            configVersion,
-        });
-        const catalogEntries = catalog.entries.map((entry) => ({
-            ...entry,
-            credentialStored: storedCredentialProviderIds.has(entry.id),
-            credentialType: storedCredentialTypes.get(entry.id) ?? null,
-        }));
-        return {
-            scope,
-            path: document.path,
-            exists: document.exists,
-            revision: document.revision,
-            workspaceAvailable: document.workspaceAvailable,
-            customConfigPath: document.customConfigPath,
-            catalog: (0, providerCatalog_1.mergeConfiguredCatalogEntries)(catalogEntries, configured),
-            configured,
-        };
+    assertProviderSettingsWorkspace(cwd) {
+        this.providerSettingsController.assertProviderSettingsWorkspace(cwd);
+    }
+    async buildProviderSettingsSnapshot(scope, forceRefresh, sourceId) {
+        return this.providerSettingsController.buildProviderSettingsSnapshot(scope, forceRefresh, sourceId);
     }
     async loadStoredProviderCredentials() {
         try {
@@ -1732,7 +1468,7 @@ class SidebarProvider {
                 const payload = await this.requestServeJson("/auth");
                 return Array.isArray(payload)
                     ? payload.flatMap((entry) => {
-                        if (!isRecord(entry) || typeof entry.id !== "string") {
+                        if (!(0, sidebarHelpers_1.isRecord)(entry) || typeof entry.id !== "string") {
                             return [];
                         }
                         const method = entry.type === "oauth"
@@ -1817,7 +1553,7 @@ class SidebarProvider {
         ]);
         const providers = new Map();
         for (const entry of models) {
-            const parsed = splitModel(entry.name);
+            const parsed = (0, sidebarHelpers_1.splitModel)(entry.name);
             const providerId = entry.providerID || parsed?.providerID;
             const modelId = parsed?.modelID;
             if (!providerId || !modelId) {
@@ -1931,13 +1667,13 @@ class SidebarProvider {
             ok: true,
             payload: {
                 commands: commandsResult.status === "fulfilled"
-                    ? normalizeComposerCommands(commandsResult.value)
+                    ? (0, sidebarHelpers_1.normalizeComposerCommands)(commandsResult.value)
                     : [],
                 skills: skillsResult.status === "fulfilled"
-                    ? normalizeComposerSkills(skillsResult.value)
+                    ? (0, sidebarHelpers_1.normalizeComposerSkills)(skillsResult.value)
                     : [],
                 mcpServers: mcpResult.status === "fulfilled"
-                    ? normalizeComposerMcpServers(mcpResult.value)
+                    ? (0, sidebarHelpers_1.normalizeComposerMcpServers)(mcpResult.value)
                     : [],
                 ...(mcpResult.status === "rejected"
                     ? {
@@ -1948,6 +1684,531 @@ class SidebarProvider {
                     : {}),
             },
         });
+    }
+    getResourceConfigurationPathContext() {
+        const uri = vscode.workspace.workspaceFolders?.[0]?.uri;
+        return {
+            workspaceFolder: uri?.scheme === "file" ? uri.fsPath : undefined,
+            canCreate: this.isSupportedHost() && vscode.workspace.isTrusted === true,
+        };
+    }
+    async readResourceConfigurationSnapshot(kind) {
+        let nativeSources = [];
+        let skills = [];
+        const errors = [];
+        try {
+            const v2 = await this.isV2Runtime();
+            const [sourcesResult, skillsResult] = await Promise.allSettled([
+                v2
+                    ? this.requestServeJson("/config/sources")
+                    : Promise.resolve([]),
+                kind === "skills"
+                    ? this.requestServeJson("/skill")
+                    : Promise.resolve([]),
+            ]);
+            if (sourcesResult.status === "fulfilled") {
+                nativeSources = sourcesResult.value;
+            }
+            else {
+                errors.push("OpenCode configuration sources are unavailable.");
+            }
+            if (skillsResult.status === "fulfilled") {
+                skills = (0, sidebarHelpers_1.normalizeComposerSkills)(skillsResult.value);
+            }
+            else {
+                errors.push("Skill sources are unavailable.");
+            }
+        }
+        catch {
+            errors.push("OpenCode configuration sources are unavailable.");
+        }
+        const snapshot = await (0, resourceConfiguration_1.listResourceConfiguration)(kind, {
+            ...this.getResourceConfigurationPathContext(),
+            nativeSources,
+            skills,
+        });
+        snapshot.errors = [...errors, ...snapshot.errors].slice(0, 20);
+        return snapshot;
+    }
+    async handleResourceConfigurationListRequest(webview, requestId, kind) {
+        const generation = (this.resourceConfigurationListGenerations.get(kind) ?? 0) + 1;
+        this.resourceConfigurationListGenerations.set(kind, generation);
+        try {
+            const snapshot = await this.readResourceConfigurationSnapshot(kind);
+            if (this.disposed)
+                return;
+            if (this.resourceConfigurationListGenerations.get(kind) === generation) {
+                this.resourceConfigurationSnapshots.set(kind, snapshot);
+            }
+            this.respond(webview, {
+                type: "resources.config.list.response",
+                requestId,
+                ok: true,
+                payload: { kind, snapshot },
+            });
+        }
+        catch (error) {
+            this.respondError(webview, requestId, error, "获取配置来源失败。");
+        }
+    }
+    getResourceConfigurationSource(kind, sourceId) {
+        const snapshot = this.resourceConfigurationSnapshots.get(kind);
+        if (!snapshot) {
+            throw new Error("Unknown configuration source. Refresh the configuration list.");
+        }
+        return (0, resourceConfiguration_1.resolveResourceConfigurationSource)(sourceId, snapshot);
+    }
+    recordCreatedResourceConfigurationSource(source) {
+        for (const [kind, snapshot] of this.resourceConfigurationSnapshots) {
+            if (source.kind !== "config"
+                && !(source.kind === "agent" && kind === "agents")
+                && !(source.kind === "skill" && kind === "skills")) {
+                continue;
+            }
+            const matches = (entry) => entry.id === source.id
+                || (entry.path === source.path && entry.kind === source.kind && entry.scope === source.scope);
+            const exists = snapshot.sources.some(matches);
+            this.resourceConfigurationListGenerations.set(kind, (this.resourceConfigurationListGenerations.get(kind) ?? 0) + 1);
+            this.resourceConfigurationSnapshots.set(kind, {
+                ...snapshot,
+                sources: exists
+                    ? snapshot.sources.map((entry) => matches(entry) ? source : entry)
+                    : [...snapshot.sources, source],
+            });
+        }
+    }
+    async openResourceConfigurationDocument(source, line, column) {
+        await (0, resourceConfiguration_1.assertResourceConfigurationSource)(source);
+        if (!source.path || this.disposed)
+            return;
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.file(source.path));
+        if (this.disposed)
+            return;
+        const editor = await vscode.window.showTextDocument(document, {
+            preview: false,
+            preserveFocus: false,
+        });
+        if (line) {
+            const lineIndex = Math.min(line - 1, Math.max(0, document.lineCount - 1));
+            const columnIndex = Math.min((column ?? 1) - 1, document.lineAt(lineIndex).text.length);
+            const position = new vscode.Position(lineIndex, columnIndex);
+            editor.selection = new vscode.Selection(position, position);
+            editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+        }
+    }
+    async handleResourceConfigurationOpenRequest(webview, requestId, kind, sourceId, line, column) {
+        try {
+            const source = this.getResourceConfigurationSource(kind, sourceId);
+            await this.openResourceConfigurationDocument(source, line, column);
+            if (this.disposed || !source.path)
+                return;
+            this.respond(webview, {
+                type: "resources.config.open.response",
+                requestId,
+                ok: true,
+                payload: { sourceId, path: source.path },
+            });
+        }
+        catch (error) {
+            this.respondError(webview, requestId, error, "打开配置来源失败。");
+        }
+    }
+    async handleResourceConfigurationCreateRequest(webview, requestId, kind, scope, name, mode) {
+        try {
+            if (this.disposed)
+                return;
+            if (vscode.workspace.isTrusted !== true) {
+                throw new Error("Workspace trust is required to create configuration files.");
+            }
+            if (this.currentRun || this.runStartReservation) {
+                throw new Error("Wait for the current task before creating configuration files.");
+            }
+            if (this.planMutationPending) {
+                throw new Error("Plan file creation is in progress. Try again shortly.");
+            }
+            if (this.resourceConfigurationMutationPending) {
+                throw new Error("Configuration file creation is already in progress.");
+            }
+            this.resourceConfigurationMutationPending = true;
+            try {
+                const source = await (0, resourceConfiguration_1.createResourceDefinition)(kind, scope, name, mode, this.getResourceConfigurationPathContext());
+                this.recordCreatedResourceConfigurationSource(source);
+                await this.openResourceConfigurationDocument(source);
+                if (this.disposed)
+                    return;
+                this.respond(webview, {
+                    type: "resources.config.create.response",
+                    requestId,
+                    ok: true,
+                    payload: { source },
+                });
+            }
+            finally {
+                this.resourceConfigurationMutationPending = false;
+            }
+        }
+        catch (error) {
+            this.respondError(webview, requestId, error, "新建配置文件失败。");
+        }
+    }
+    async handleResourceConfigurationValidateRequest(webview, requestId, kind, sourceId) {
+        try {
+            const source = this.getResourceConfigurationSource(kind, sourceId);
+            await (0, resourceConfiguration_1.assertResourceConfigurationSource)(source);
+            const normalize = (value) => process.platform === "win32"
+                ? path.normalize(value).toLowerCase()
+                : path.normalize(value);
+            const document = vscode.workspace.textDocuments.find((entry) => entry.uri.scheme === "file"
+                && source.path !== undefined
+                && normalize(entry.uri.fsPath) === normalize(source.path));
+            const version = document?.version;
+            const validation = await (0, resourceConfiguration_1.validateResourceConfiguration)(source, document?.getText(), document?.isDirty ?? false);
+            if (document && (document.version !== version || document.isClosed
+                || !vscode.workspace.textDocuments.includes(document))) {
+                throw new Error("The document changed during syntax checking. Check it again.");
+            }
+            if (document)
+                validation.dirty = document.isDirty;
+            if (this.disposed)
+                return;
+            this.respond(webview, {
+                type: "resources.config.validate.response",
+                requestId,
+                ok: true,
+                payload: validation,
+            });
+        }
+        catch (error) {
+            this.respondError(webview, requestId, error, "检查配置语法失败。");
+        }
+    }
+    async handlePlansListRequest(webview, requestId) {
+        try {
+            if (this.disposed)
+                return;
+            const snapshot = await this.planWorkflow.list(this.isSupportedHost() && vscode.workspace.isTrusted === true);
+            if (this.disposed)
+                return;
+            this.respond(webview, {
+                type: "plans.list.response", requestId, ok: true,
+                payload: { snapshot: { ...snapshot, plans: snapshot.plans.map((plan) => this.decoratePlanSummary(plan)) } },
+            });
+            this.postRunSnapshot(webview);
+        }
+        catch (error) {
+            if (this.disposed)
+                return;
+            this.respondError(webview, requestId, error, "Could not list project plans.");
+        }
+    }
+    async handlePlansSourceRequest(webview, requestId, sessionId, messageId) {
+        try {
+            if (this.disposed)
+                return;
+            const source = await this.planWorkflow.source(sessionId, messageId);
+            if (this.disposed)
+                return;
+            this.respond(webview, { type: "plans.source.response", requestId, ok: true, payload: source });
+        }
+        catch (error) {
+            if (this.disposed)
+                return;
+            this.respondError(webview, requestId, error, "Could not review this response.");
+        }
+    }
+    async handlePlansCreateRequest(webview, requestId, sourceId, title) {
+        try {
+            if (this.disposed)
+                return;
+            if (!this.isSupportedHost() || vscode.workspace.isTrusted !== true) {
+                throw new Error("Workspace trust is required to save plans.");
+            }
+            if (this.currentRun || this.runStartReservation) {
+                throw new Error("Wait for the current task before saving plans.");
+            }
+            if (this.planMutationPending || this.resourceConfigurationMutationPending) {
+                throw new Error("A workspace file is being created. Try again shortly.");
+            }
+            this.planMutationPending = true;
+            try {
+                const plan = await this.planWorkflow.create(sourceId, title);
+                if (this.disposed)
+                    return;
+                this.respond(webview, {
+                    type: "plans.create.response", requestId, ok: true,
+                    payload: { plan: this.decoratePlanSummary(plan) },
+                });
+            }
+            finally {
+                this.planMutationPending = false;
+            }
+        }
+        catch (error) {
+            if (this.disposed)
+                return;
+            this.respondError(webview, requestId, error, "Could not save this plan.");
+        }
+    }
+    async handlePlansOpenRequest(webview, requestId, id) {
+        try {
+            if (this.disposed)
+                return;
+            const plan = await this.planWorkflow.resolve(id);
+            const document = await vscode.workspace.openTextDocument(vscode.Uri.file(plan.path));
+            await this.planWorkflow.resolve(id);
+            if (this.disposed)
+                return;
+            await vscode.window.showTextDocument(document, { preview: false, preserveFocus: false });
+            if (this.disposed)
+                return;
+            this.respond(webview, {
+                type: "plans.open.response", requestId, ok: true, payload: { id, path: plan.path },
+            });
+        }
+        catch (error) {
+            if (this.disposed)
+                return;
+            this.respondError(webview, requestId, error, "Could not open this plan.");
+        }
+    }
+    async handlePlansPrepareRequest(webview, requestId, id, options) {
+        try {
+            if (this.disposed)
+                return;
+            const preparation = await this.planWorkflow.prepare(id, options);
+            if (this.disposed)
+                return;
+            this.respond(webview, {
+                type: "plans.prepare.response", requestId, ok: true,
+                payload: { ...preparation, plan: this.decoratePlanSummary(preparation.plan) },
+            });
+        }
+        catch (error) {
+            if (this.disposed)
+                return;
+            this.respondError(webview, requestId, error, "Could not review this plan.");
+        }
+    }
+    async handlePlansExecuteRequest(webview, requestId, preparationId) {
+        try {
+            if (this.disposed)
+                return;
+            const reviewed = this.planWorkflow.takePreparation(preparationId);
+            const preparation = reviewed.preparation;
+            await this.handleRunStartRequest(webview, requestId, {
+                message: (0, plans_1.formatApprovedPlanPrompt)(preparation),
+                model: preparation.options.model,
+                agent: preparation.options.agent,
+                ...(preparation.options.sessionMode === "source" ? { sessionId: preparation.plan.sourceSessionId } : {}),
+                title: preparation.plan.title,
+                thinking: preparation.options.thinking,
+                variant: preparation.options.variant,
+            }, { preparation, verify: reviewed.verify });
+        }
+        catch (error) {
+            if (this.disposed)
+                return;
+            this.respondError(webview, requestId, error, "Could not start this plan.");
+        }
+    }
+    async readVerifiedPlanSource(sessionId, messageId) {
+        const cwd = this.getPlanWorkspaceFolder();
+        if (!cwd || !this.isSupportedHost())
+            throw new Error("Open a supported workspace before saving plans.");
+        let initial;
+        let latest;
+        let rawMessages;
+        try {
+            initial = await this.getSessionInfoForRead(sessionId);
+            await this.assertPlanSessionWorkspace(initial, cwd);
+            rawMessages = await this.getSessionMessagesForRead(sessionId, new AbortController().signal);
+            latest = await this.getSessionInfoForRead(sessionId);
+        }
+        catch {
+            throw new Error("The source response could not be read. Refresh the conversation.");
+        }
+        await this.assertPlanSessionWorkspace(latest, cwd);
+        if ((latest.id !== undefined && latest.id !== sessionId)
+            || JSON.stringify(initial.revert ?? null) !== JSON.stringify(latest.revert ?? null)) {
+            throw new Error("The conversation changed during review. Refresh it before saving.");
+        }
+        const visible = (0, sidebarHelpers_1.applyRevertToExportMessages)((0, sidebarHelpers_1.parseSessionMessageRecords)(rawMessages), latest.revert ?? undefined);
+        const matches = visible.filter((message) => (0, sidebarHelpers_1.isRecord)(message.info) && message.info.id === messageId);
+        const source = matches.length === 1 ? matches[0] : undefined;
+        const info = source && (0, sidebarHelpers_1.isRecord)(source.info) ? source.info : undefined;
+        if (!source || !info || (info.sessionID !== undefined && info.sessionID !== sessionId)
+            || (info.error !== undefined && info.error !== null)) {
+            throw new Error("Only an available, completed assistant response can be saved as a plan.");
+        }
+        const message = (0, parsers_1.liveMessagesToTranscript)([{
+                info,
+                parts: source.parts.filter((part) => !(0, sidebarHelpers_1.isRecord)(part) || part.synthetic !== true),
+            }])[0];
+        if (!message || !(0, plans_1.isCompletedPlanSource)(message)) {
+            throw new Error("Only an available, completed assistant response can be saved as a plan.");
+        }
+        return {
+            sessionId, messageId,
+            title: (typeof latest.title === "string" ? latest.title : "Plan")
+                .replace(/\p{Cc}/gu, " ").trim().slice(0, 160) || "Plan",
+            text: (0, plans_1.getPlanText)(message.parts),
+        };
+    }
+    getPlanWorkspaceFolder() {
+        const uri = vscode.workspace.workspaceFolders?.[0]?.uri;
+        return uri && ["file", "vscode-remote"].includes(uri.scheme) ? this.getDefaultCwd() : undefined;
+    }
+    async assertPlanSessionWorkspace(info, cwd) {
+        if (typeof info.directory !== "string" || !path.isAbsolute(info.directory)) {
+            throw new Error("The source conversation workspace could not be verified.");
+        }
+        const [workspace, source] = await Promise.all([
+            fs.promises.realpath(cwd), fs.promises.realpath(info.directory),
+        ]);
+        if ((0, sidebarHelpers_1.planPathKey)(workspace) !== (0, sidebarHelpers_1.planPathKey)(source) || (0, sidebarHelpers_1.planPathKey)(this.getDefaultCwd() ?? "") !== (0, sidebarHelpers_1.planPathKey)(cwd)) {
+            throw new Error("The source conversation belongs to a different workspace.");
+        }
+    }
+    readPlanEditorBuffer(filePath) {
+        if (this.disposed)
+            return undefined;
+        const document = vscode.workspace.textDocuments.find((entry) => ["file", "vscode-remote"].includes(entry.uri.scheme)
+            && !entry.isClosed && (0, sidebarHelpers_1.planPathKey)(entry.uri.fsPath) === (0, sidebarHelpers_1.planPathKey)(filePath));
+        if (!document)
+            return undefined;
+        this.observePlanEditorTabs();
+        const version = document.version;
+        const key = (0, sidebarHelpers_1.planPathKey)(filePath);
+        const lifetime = this.planEditorLifetimes.get(key) ?? Symbol();
+        this.planEditorLifetimes.delete(key);
+        this.planEditorLifetimes.set(key, lifetime);
+        if (this.planEditorLifetimes.size > 200) {
+            this.planEditorLifetimes.delete(this.planEditorLifetimes.keys().next().value);
+        }
+        return {
+            text: document.getText(),
+            dirty: document.isDirty,
+            isCurrent: () => !document.isClosed && document.version === version
+                && vscode.workspace.textDocuments.includes(document)
+                && this.planEditorLifetimes.get(key) === lifetime,
+        };
+    }
+    observePlanEditorTabs() {
+        if (this.planEditorTabSubscription)
+            return;
+        // VS Code can retain the same document model after its last editor tab closes.
+        this.planEditorTabSubscription = vscode.window.tabGroups?.onDidChangeTabs((event) => {
+            for (const tab of event.closed) {
+                const input = tab.input;
+                const uris = input instanceof vscode.TabInputText ? [input.uri]
+                    : input instanceof vscode.TabInputTextDiff ? [input.original, input.modified] : [];
+                for (const uri of uris) {
+                    if (!["file", "vscode-remote"].includes(uri.scheme))
+                        continue;
+                    const key = (0, sidebarHelpers_1.planPathKey)(uri.fsPath);
+                    if (this.planEditorLifetimes.has(key))
+                        this.planEditorLifetimes.set(key, Symbol());
+                }
+            }
+        });
+    }
+    async validatePlanExecutionOptions(options, plan) {
+        if (!this.isSupportedHost() || vscode.workspace.isTrusted !== true) {
+            throw new Error("Workspace trust is required to run plans.");
+        }
+        if (options.agent.trim().toLowerCase() === "plan")
+            throw new Error("Choose an execution agent other than Plan.");
+        let agents;
+        let models;
+        try {
+            if (await this.isV2Runtime()) {
+                agents = await this.fetchV2AgentSummaries();
+            }
+            else {
+                agents = (0, parsers_1.parseAgentList)((await (0, opencodeCli_1.agentList)({ cwd: this.getDefaultCwd() })).stdout).map((entry) => ({
+                    name: entry.name, isPrimary: entry.isPrimary,
+                    hidden: LEGACY_HIDDEN_AGENT_NAMES.has(entry.name.trim().toLowerCase()),
+                }));
+            }
+            models = await this.getModelsPayload();
+        }
+        catch {
+            throw new Error("OpenCode model and agent metadata is unavailable.");
+        }
+        if (!agents.some((agent) => agent.name === options.agent && agent.isPrimary !== false && agent.hidden !== true)) {
+            throw new Error("The execution agent is unavailable. Refresh the agent list.");
+        }
+        const model = models.find((entry) => entry.name === options.model);
+        if (!model || (options.variant && !model.variants?.includes(options.variant))
+            || (options.thinking === true && model.supportsThinking !== true)) {
+            throw new Error("The execution model or thinking option is unavailable. Refresh the model list.");
+        }
+        if (options.sessionMode === "source") {
+            const cwd = this.getDefaultCwd();
+            if (!cwd)
+                throw new Error("Open a workspace before running plans.");
+            const info = await this.getSessionInfoForRead(plan.sourceSessionId);
+            await this.assertPlanSessionWorkspace(info, cwd);
+        }
+        if (vscode.workspace.isTrusted !== true) {
+            throw new Error("Workspace trust is required to run plans.");
+        }
+    }
+    decoratePlanSummary(plan) {
+        const record = this.planRunRecords.get(plan.id);
+        if (!record)
+            return { ...plan };
+        return {
+            ...plan,
+            lastRun: {
+                ...record,
+                outcome: record.outcome === "running" && this.currentRun?.requestId !== record.requestId
+                    ? "unknown" : record.outcome,
+            },
+        };
+    }
+    recordPlanRun(id, record) {
+        this.planRunRecords.set(id, { ...record });
+        while (this.planRunRecords.size > 200)
+            this.planRunRecords.delete(this.planRunRecords.keys().next().value);
+        const stored = Object.fromEntries(this.planRunRecords);
+        this.planRunPersistence = this.planRunPersistence
+            .then(() => this.workspaceState.update(PLAN_RUNS_WORKSPACE_KEY, stored))
+            .catch(() => { (0, diagnostics_1.logWarn)("Could not persist plan execution metadata."); });
+    }
+    reserveRunStart(requestId) {
+        if (this.disposed)
+            throw new Error("Task startup is no longer available.");
+        if (this.currentRun || this.runStartReservation)
+            throw new Error("已有运行中的任务，请先停止。");
+        if (this.resourceConfigurationMutationPending) {
+            throw new Error("Configuration file creation is in progress. Try again shortly.");
+        }
+        if (this.planMutationPending)
+            throw new Error("Plan file creation is in progress. Try again shortly.");
+        const reservation = { requestId, controller: new AbortController() };
+        this.runStartReservation = reservation;
+        return reservation;
+    }
+    assertRunStartReservation(reservation) {
+        if (this.disposed || reservation.controller.signal.aborted || this.runStartReservation !== reservation) {
+            throw new Error("Task startup was cancelled.");
+        }
+        if (this.currentRun)
+            throw new Error("已有运行中的任务，请先停止。");
+    }
+    assertRunCanSend(requestId, signal, cwd) {
+        if (this.disposed || this.currentRun?.requestId !== requestId || signal.aborted) {
+            const error = new Error("Task startup was cancelled.");
+            error.name = "AbortError";
+            throw error;
+        }
+        if ((0, sidebarHelpers_1.planPathKey)(this.getDefaultCwd() ?? "") !== (0, sidebarHelpers_1.planPathKey)(cwd ?? "")) {
+            throw new Error("The workspace changed before sending the task.");
+        }
+        if (this.currentRun.planExecution && vscode.workspace.isTrusted !== true) {
+            throw new Error("Workspace trust is required to run plans.");
+        }
     }
     async handleMcpSetEnabledRequest(webview, requestId, name, enabled) {
         try {
@@ -1981,7 +2242,7 @@ class SidebarProvider {
                 lastReadError = error instanceof Error ? error.message : String(error);
                 continue;
             }
-            const server = normalizeComposerMcpServers(status).find((entry) => entry.name === name);
+            const server = (0, sidebarHelpers_1.normalizeComposerMcpServers)(status).find((entry) => entry.name === name);
             if (!server) {
                 continue;
             }
@@ -2023,7 +2284,7 @@ class SidebarProvider {
                 .map((entry) => entry.trim())
                 .filter((entry) => entry.length > 0 && !entry.startsWith("#"))
                 .map((entry) => this.resolveDroppedWorkspaceResource(entry))));
-            const resources = uniqueWorkspaceResources(resolved.filter((entry) => Boolean(entry)));
+            const resources = (0, sidebarHelpers_1.uniqueWorkspaceResources)(resolved.filter((entry) => Boolean(entry)));
             this.respond(webview, {
                 type: "workspace.resources.resolve.response",
                 requestId,
@@ -2040,7 +2301,7 @@ class SidebarProvider {
         if (folders.length === 0) {
             return [];
         }
-        const searchGlobs = buildWorkspaceSearchGlobs(query);
+        const searchGlobs = (0, sidebarHelpers_1.buildWorkspaceSearchGlobs)(query);
         const fileGroups = await Promise.all(searchGlobs.map((glob, index) => vscode.workspace.findFiles(glob, undefined, index === 0 ? 1600 : 1000)));
         const files = [
             ...new Map(fileGroups.flat().map((uri) => [uri.toString(), uri])).values(),
@@ -2071,7 +2332,7 @@ class SidebarProvider {
             }
         }
         return [...candidates.values()]
-            .map((resource) => ({ resource, score: scoreWorkspaceResource(resource, query) }))
+            .map((resource) => ({ resource, score: (0, sidebarHelpers_1.scoreWorkspaceResource)(resource, query) }))
             .filter((entry) => entry.score < Number.POSITIVE_INFINITY)
             .sort((left, right) => left.score - right.score || left.resource.path.localeCompare(right.resource.path))
             .slice(0, 60)
@@ -2253,85 +2514,98 @@ class SidebarProvider {
             return { ok: false, error: message };
         }
     }
-    async handleRunStartRequest(webview, requestId, payload) {
-        if (this.currentRun) {
-            this.respond(webview, {
-                type: "webview.error",
-                requestId,
-                ok: false,
-                error: "已有运行中的任务，请先停止。",
-            });
-            return;
-        }
-        if (!this.isSupportedHost()) {
-            this.respond(webview, {
-                type: "webview.error",
-                requestId,
-                ok: false,
-                error: "当前扩展宿主暂不支持运行 opencode。请在 Windows 本机、Linux 本机、Remote-WSL 或 Remote-SSH Linux 中使用。",
-            });
-            return;
-        }
-        if (payload.sessionId) {
-            try {
+    async handleRunStartRequest(webview, requestId, payload, admission) {
+        let reservation;
+        let controller;
+        let startedAt;
+        const cwd = this.getDefaultCwd();
+        try {
+            reservation = this.reserveRunStart(requestId);
+            controller = reservation.controller;
+            if (!this.isSupportedHost()) {
+                throw new Error("当前扩展宿主暂不支持运行 opencode。请在 Windows 本机、Linux 本机、Remote-WSL 或 Remote-SSH Linux 中使用。");
+            }
+            if (admission)
+                await admission.verify();
+            this.assertRunStartReservation(reservation);
+            if (payload.sessionId) {
                 const statuses = await this.requestServeJson("/session/status");
+                this.assertRunStartReservation(reservation);
                 const status = statuses[payload.sessionId];
                 if (status?.type === "busy" || status?.type === "retry") {
-                    this.respond(webview, {
-                        type: "webview.error",
-                        requestId,
-                        ok: false,
-                        error: "当前会话仍有任务在运行，消息未发送，请先返回该任务或等待它完成。",
-                    });
-                    return;
+                    throw new Error("当前会话仍有任务在运行，消息未发送，请先返回该任务或等待它完成。");
                 }
             }
+            startedAt = Date.now();
+            const placeholderTitle = (0, sessionTitle_1.resolveNewSessionTitle)(payload);
+            const recoveryTranscript = [
+                { created: startedAt, role: "user", parts: [{ type: "text", text: payload.message }] },
+                { created: startedAt, role: "assistant", parts: [] },
+            ];
+            try {
+                await Promise.all([
+                    this.workspaceState.update(SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_MODEL, payload.model),
+                    this.workspaceState.update(SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_AGENT, payload.agent),
+                ]);
+            }
             catch (error) {
-                this.respondError(webview, requestId, error, "发送前无法确认会话状态。");
-                return;
+                const message = error instanceof Error ? error.message : String(error);
+                (0, diagnostics_1.logWarn)(`persist selection failed: ${message}`);
+                console.warn("[opencode-ui] persist selection failed:", message);
+            }
+            if (admission)
+                await admission.verify();
+            this.assertRunStartReservation(reservation);
+            if (admission && vscode.workspace.isTrusted !== true) {
+                throw new Error("Workspace trust is required to run plans.");
+            }
+            if ((0, sidebarHelpers_1.planPathKey)(this.getDefaultCwd() ?? "") !== (0, sidebarHelpers_1.planPathKey)(cwd ?? "")) {
+                throw new Error("The workspace changed before task startup. Try again.");
+            }
+            if (this.resourceConfigurationMutationPending) {
+                throw new Error("Configuration file creation is in progress. Try again shortly.");
+            }
+            if (this.planMutationPending)
+                throw new Error("Plan file creation is in progress. Try again shortly.");
+            this.currentRun = {
+                requestId, revision: 0, controller, startedAt,
+                promptText: payload.message, placeholderTitle,
+                startedNewSession: !payload.sessionId,
+                ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+                recoveryTranscript, recoveryAssistantIndex: 1, queue: [], initialPromptSubmitted: false,
+                ...(admission ? { planExecution: {
+                        id: admission.preparation.plan.id,
+                        title: admission.preparation.plan.title,
+                        path: admission.preparation.plan.path,
+                        revision: admission.preparation.revision,
+                        options: { ...admission.preparation.options },
+                    } } : {}),
+            };
+            this.lastTerminalRun = undefined;
+            if (admission) {
+                this.recordPlanRun(admission.preparation.plan.id, {
+                    requestId, startedAt, outcome: "running",
+                    ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+                });
+                this.respond(webview, {
+                    type: "plans.execute.response", requestId, ok: true,
+                    payload: { planId: admission.preparation.plan.id, snapshot: this.getActiveRunSnapshot() },
+                });
+            }
+            else {
+                this.respond(webview, { type: "run.start.response", requestId, ok: true });
             }
         }
-        const controller = new AbortController();
-        const startedAt = Date.now();
-        const placeholderTitle = resolveNewSessionTitle(payload);
-        const recoveryTranscript = [
-            {
-                created: startedAt,
-                role: "user",
-                parts: [{ type: "text", text: payload.message }],
-            },
-            {
-                created: startedAt,
-                role: "assistant",
-                parts: [],
-            },
-        ];
-        try {
-            await Promise.all([
-                this.workspaceState.update(SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_MODEL, payload.model),
-                this.workspaceState.update(SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_AGENT, payload.agent),
-            ]);
-        }
         catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            (0, diagnostics_1.logWarn)(`persist selection failed: ${message}`);
-            console.warn("[opencode-ui] persist selection failed:", message);
+            if (!reservation?.controller.signal.aborted && !this.disposed) {
+                this.respondError(webview, requestId, error, "Could not start the task.");
+            }
+            return;
         }
-        this.currentRun = {
-            requestId,
-            revision: 0,
-            controller,
-            startedAt,
-            promptText: payload.message,
-            placeholderTitle,
-            startedNewSession: !payload.sessionId,
-            recoveryTranscript,
-            recoveryAssistantIndex: 1,
-            queue: [],
-            initialPromptSubmitted: false,
-        };
-        this.lastTerminalRun = undefined;
-        this.respond(webview, { type: "run.start.response", requestId, ok: true });
+        finally {
+            if (reservation && this.runStartReservation === reservation)
+                this.runStartReservation = undefined;
+        }
         let watchdog;
         let inlineDiffRun;
         let inlineDiffFinished = false;
@@ -2345,25 +2619,22 @@ class SidebarProvider {
             });
         };
         try {
-            const runtime = await (0, serveManager_1.ensureServeRunning)(this.getDefaultCwd());
+            const runtime = await (0, serveManager_1.ensureServeRunning)(cwd);
+            this.assertRunCanSend(requestId, controller.signal, cwd);
             const sessionId = await this.ensureSessionForPrompt(payload);
-            if (this.currentRun?.requestId !== requestId) {
-                return;
-            }
+            this.assertRunCanSend(requestId, controller.signal, cwd);
             this.invalidateSessionExportCache(sessionId);
             this.currentRun.sessionId = sessionId;
             this.respondRunEvent(webview, requestId, { type: "session", sessionId });
             await this.prependSessionHistoryToCurrentRun(requestId, sessionId);
-            if (this.currentRun?.requestId !== requestId) {
-                return;
-            }
+            this.assertRunCanSend(requestId, controller.signal, cwd);
             if (runtime.apiVersion === "v2" && !this.currentRun.messageBaselineIds) {
                 throw new Error("无法确认 OpenCode 会话历史，消息尚未发送，请重试。");
             }
             inlineDiffRun = this.inlineDiff.beginRun({
                 runId: requestId,
                 sessionId,
-                cwd: this.getDefaultCwd() ?? process.cwd(),
+                cwd: cwd ?? process.cwd(),
                 startedAt: Date.now(),
                 promptText: payload.message,
             });
@@ -2413,6 +2684,7 @@ class SidebarProvider {
                         completionResult = streamStart.result;
                     }
                     else {
+                        this.assertRunCanSend(requestId, controller.signal, cwd);
                         await this.sendPromptTurn(sessionId, turnPayload, controller.signal);
                         if (this.currentRun?.requestId === requestId) {
                             this.currentRun.initialPromptSubmitted = true;
@@ -2504,7 +2776,7 @@ class SidebarProvider {
     }
     async sendPromptTurn(sessionId, payload, signal, messageId) {
         if (payload.command) {
-            const parts = buildPromptParts("", payload.files, this.hostKind).filter((part) => part.type === "file");
+            const parts = (0, sidebarHelpers_1.buildPromptParts)("", payload.files, this.hostKind).filter((part) => part.type === "file");
             await this.requestServeJson(`/session/${encodeURIComponent(sessionId)}/command`, {
                 method: "POST",
                 signal,
@@ -2526,9 +2798,9 @@ class SidebarProvider {
             body: JSON.stringify({
                 ...(messageId ? { messageID: messageId } : {}),
                 agent: payload.agent,
-                model: splitModel(payload.model),
+                model: (0, sidebarHelpers_1.splitModel)(payload.model),
                 variant: payload.variant || undefined,
-                parts: buildPromptParts(payload.message, payload.files, this.hostKind),
+                parts: (0, sidebarHelpers_1.buildPromptParts)(payload.message, payload.files, this.hostKind),
             }),
         });
     }
@@ -2842,7 +3114,7 @@ class SidebarProvider {
             if (!run || run.requestId !== requestId) {
                 return;
             }
-            run.messageBaselineIds = new Set(Array.isArray(rawMessages) ? rawMessages.flatMap((message) => isRecord(message) && isRecord(message.info) && typeof message.info.id === "string"
+            run.messageBaselineIds = new Set(Array.isArray(rawMessages) ? rawMessages.flatMap((message) => (0, sidebarHelpers_1.isRecord)(message) && (0, sidebarHelpers_1.isRecord)(message.info) && typeof message.info.id === "string"
                 ? [message.info.id] : []) : []);
             const currentTurn = run.recoveryTranscript.slice(-2);
             run.recoveryTranscript = [...history, ...currentTurn];
@@ -2857,11 +3129,21 @@ class SidebarProvider {
     }
     async handleRunStopRequest(webview, requestId) {
         const run = this.currentRun;
-        const hadRun = Boolean(run);
+        const reservation = this.runStartReservation;
+        const hadRun = Boolean(run || reservation);
+        if (reservation) {
+            reservation.controller.abort();
+            this.runStartReservation = undefined;
+            this.respond(webview, {
+                type: "webview.error", requestId: reservation.requestId, ok: false,
+                error: "Task startup was cancelled.",
+            });
+        }
+        if (run)
+            this.stopCurrentRun();
         if (run?.sessionId) {
             await this.abortServeSession(run.sessionId);
         }
-        this.stopCurrentRun();
         this.respond(webview, {
             type: "run.stop.response",
             requestId,
@@ -2986,10 +3268,16 @@ class SidebarProvider {
         if (isCurrentRun &&
             (event.type === "part" ||
                 event.type === "context.usage" ||
+                event.type === "message.usage" ||
                 event.type === "error")) {
             run.recoveryTranscript = (0, runTranscript_1.applyRunEventToTranscript)(run.recoveryTranscript, event, run.recoveryAssistantIndex);
         }
         const revision = isCurrentRun ? ++run.revision : 0;
+        if (isCurrentRun && event.type === "session" && run.planExecution) {
+            this.recordPlanRun(run.planExecution.id, {
+                requestId, sessionId: event.sessionId, startedAt: run.startedAt, outcome: "running",
+            });
+        }
         if (isCurrentRun &&
             (event.type === "done" ||
                 event.type === "stopped" ||
@@ -3035,6 +3323,15 @@ class SidebarProvider {
                     : "failed",
             completedAt,
         };
+        if (snapshot.planExecution) {
+            this.recordPlanRun(snapshot.planExecution.id, {
+                requestId: snapshot.requestId,
+                startedAt: snapshot.startedAt,
+                completedAt,
+                outcome: this.lastTerminalRun.outcome,
+                ...(snapshot.sessionId ? { sessionId: snapshot.sessionId } : {}),
+            });
+        }
     }
     async ensureSessionForPrompt(payload) {
         if (payload.sessionId) {
@@ -3043,7 +3340,7 @@ class SidebarProvider {
         const created = await this.requestServeJson("/session", {
             method: "POST",
             body: JSON.stringify({
-                title: resolveNewSessionTitle(payload),
+                title: (0, sessionTitle_1.resolveNewSessionTitle)(payload),
             }),
         });
         return created.id;
@@ -3270,121 +3567,22 @@ class SidebarProvider {
     }
     async computeUndoPayload(sessionId) {
         const [cachedExport, sessionInfo] = await Promise.all([
-            this.getSessionExportData(sessionId),
+            this.sessionHistory.getExportData(sessionId),
             this.getSessionInfoForRead(sessionId),
         ]);
-        const targets = collectUserTimelineTargetsFromItems(this.getTimelineItemsFromSessionExport(cachedExport));
-        if (targets.length === 0) {
-            return null;
-        }
-        const revertMessageId = sessionInfo.revert?.messageID;
-        if (typeof revertMessageId !== "string" ||
-            revertMessageId.trim().length === 0) {
-            const last = targets[targets.length - 1];
-            return last
-                ? { messageId: last.messageId, composerText: last.text }
-                : null;
-        }
-        let fallback = null;
-        for (const target of targets) {
-            if (target.messageId < revertMessageId) {
-                fallback = { messageId: target.messageId, composerText: target.text };
-                continue;
-            }
-            break;
-        }
-        return fallback;
+        return this.sessionHistory.computeUndoPayload(cachedExport, sessionInfo.revert?.messageID);
     }
     async computeRevertPayload(sessionId, messageId) {
-        const cachedExport = await this.getSessionExportData(sessionId);
-        const target = collectUserTimelineTargetsFromItems(this.getTimelineItemsFromSessionExport(cachedExport)).find((item) => item.messageId === messageId);
-        if (!target) {
-            throw new Error("The selected user message is no longer available in this session.");
-        }
-        return { messageId: target.messageId, composerText: target.text };
+        const cachedExport = await this.sessionHistory.getExportData(sessionId);
+        return this.sessionHistory.computeRevertPayload(cachedExport, messageId);
     }
     async computeForkBoundaryMessageId(sessionId, messageId) {
-        const cachedExport = await this.getSessionExportData(sessionId);
-        const sourceIndex = cachedExport.data.messages.findIndex((message) => {
-            const info = isRecord(message.info) ? message.info : undefined;
-            return info?.id === messageId;
-        });
-        const source = cachedExport.data.messages[sourceIndex];
-        const info = source && isRecord(source.info) ? source.info : undefined;
-        if (info?.role !== "assistant") {
-            throw new Error("The selected assistant message is no longer available in this session.");
-        }
-        const finish = typeof info.finish === "string" ? info.finish.trim().toLowerCase() : "";
-        const hasText = source.parts.some((part) => {
-            if (!isRecord(part) || part.type !== "text") {
-                return false;
-            }
-            return typeof part.text === "string" && part.text.trim().length > 0;
-        });
-        if (!hasText || !finish || finish === "tool-calls" || finish === "unknown") {
-            throw new Error("Only a completed assistant response can be forked.");
-        }
-        for (const message of cachedExport.data.messages.slice(sourceIndex + 1)) {
-            const nextInfo = isRecord(message.info) ? message.info : undefined;
-            if (typeof nextInfo?.id === "string" && nextInfo.id.trim().length > 0) {
-                return nextInfo.id;
-            }
-        }
-        return undefined;
+        const cachedExport = await this.sessionHistory.getExportData(sessionId);
+        return this.sessionHistory.computeForkBoundaryMessageId(cachedExport, messageId);
     }
     async computeRedoComposerText(sessionId) {
-        const cachedExport = await this.getSessionExportData(sessionId);
-        const targets = collectUserTimelineTargetsFromItems(this.getTimelineItemsFromSessionExport(cachedExport));
-        const last = targets[targets.length - 1];
-        return last?.text;
-    }
-    async getSessionExportData(sessionId) {
-        const cached = this.sessionExportCache.get(sessionId);
-        if (cached && this.isSessionExportCacheFresh(cached)) {
-            return cached;
-        }
-        if (cached) {
-            this.sessionExportCache.delete(sessionId);
-        }
-        const inFlight = this.sessionExportInFlight.get(sessionId);
-        if (inFlight) {
-            return inFlight;
-        }
-        const task = (async () => {
-            const jsonText = await this.exportSessionWithFallback(sessionId);
-            const data = (0, parsers_1.parseExportJson)((0, parsers_1.coerceFirstJsonObject)(jsonText));
-            const nextEntry = {
-                loadedAt: Date.now(),
-                data,
-                hasAssistantText: hasAssistantTextInExportMessages(data.messages),
-                transcriptsByRevertKey: new Map(),
-            };
-            this.sessionExportCache.set(sessionId, nextEntry);
-            return nextEntry;
-        })();
-        this.sessionExportInFlight.set(sessionId, task);
-        try {
-            return await task;
-        }
-        finally {
-            if (this.sessionExportInFlight.get(sessionId) === task) {
-                this.sessionExportInFlight.delete(sessionId);
-            }
-        }
-    }
-    getTranscriptFromSessionExport(cachedExport, sessionInfo) {
-        const revertKey = `${sessionInfo.revert?.messageID ?? ""}:${sessionInfo.revert?.partID ?? ""}`;
-        const cachedTranscript = cachedExport.transcriptsByRevertKey.get(revertKey);
-        if (cachedTranscript) {
-            return cachedTranscript;
-        }
-        const visibleMessages = applyRevertToExportMessages(cachedExport.data.messages, sessionInfo.revert ?? undefined);
-        const transcript = (0, parsers_1.exportToTranscript)({
-            ...cachedExport.data,
-            messages: visibleMessages,
-        });
-        cachedExport.transcriptsByRevertKey.set(revertKey, transcript);
-        return transcript;
+        const cachedExport = await this.sessionHistory.getExportData(sessionId);
+        return this.sessionHistory.computeRedoComposerText(cachedExport);
     }
     async exportSessionWithFallback(sessionId) {
         if (await this.isV2Runtime()) {
@@ -3400,7 +3598,7 @@ class SidebarProvider {
                 });
             }
             catch (error) {
-                if (!isSessionNotFoundError(error)) {
+                if (!(0, sidebarHelpers_1.isSessionNotFoundError)(error)) {
                     throw error;
                 }
             }
@@ -3409,32 +3607,12 @@ class SidebarProvider {
             timeoutMs: 120000,
         });
     }
-    async getSessionSearchMessages(session, signal) {
-        const cached = this.sessionSearchMessageCache.get(session.id);
-        if (cached?.updated === session.updated) {
-            return cached;
-        }
-        if (cached) {
-            this.sessionSearchMessageCache.delete(session.id);
-        }
-        const rawMessages = await this.getSessionMessagesForRead(session.id, signal);
-        const records = parseSessionMessageRecords(rawMessages);
-        const value = {
-            updated: session.updated,
-            records,
-            transcript: (0, parsers_1.exportToTranscript)({ info: undefined, messages: records }),
-        };
-        if (!signal.aborted) {
-            this.sessionSearchMessageCache.set(session.id, value);
-        }
-        return value;
-    }
     async getSessionMessagesForRead(sessionId, signal) {
         try {
             return await this.requestServeJson(`/session/${encodeURIComponent(sessionId)}/message`, { signal });
         }
         catch (error) {
-            if (!isSessionNotFoundError(error)) {
+            if (!(0, sidebarHelpers_1.isSessionNotFoundError)(error)) {
                 throw error;
             }
         }
@@ -3445,7 +3623,7 @@ class SidebarProvider {
             return await this.requestServeJson(`/session/${encodeURIComponent(sessionId)}`, { signal });
         }
         catch (error) {
-            if (!isSessionNotFoundError(error)) {
+            if (!(0, sidebarHelpers_1.isSessionNotFoundError)(error)) {
                 throw error;
             }
         }
@@ -3453,7 +3631,7 @@ class SidebarProvider {
             return await this.requestServeJson(`/session/${encodeURIComponent(sessionId)}`, { includeCwd: false, signal });
         }
         catch (error) {
-            if (!isSessionNotFoundError(error)) {
+            if (!(0, sidebarHelpers_1.isSessionNotFoundError)(error)) {
                 throw error;
             }
         }
@@ -3464,31 +3642,18 @@ class SidebarProvider {
             return await this.requestServeJson(`/session/${encodeURIComponent(sessionId)}`);
         }
         catch (error) {
-            if (!isSessionNotFoundError(error)) {
+            if (!(0, sidebarHelpers_1.isSessionNotFoundError)(error)) {
                 throw error;
             }
         }
         return this.requestServeJson(`/session/${encodeURIComponent(sessionId)}`, { includeCwd: false });
     }
-    getTimelineItemsFromSessionExport(cachedExport) {
-        if (!cachedExport.timelineItems) {
-            cachedExport.timelineItems = buildTimelineItems(cachedExport.data);
-        }
-        return cachedExport.timelineItems;
-    }
-    isSessionExportCacheFresh(cachedExport) {
-        const ttlMs = cachedExport.hasAssistantText
-            ? SESSION_EXPORT_CACHE_TTL_MS
-            : EMPTY_SESSION_EXPORT_CACHE_TTL_MS;
-        return Date.now() - cachedExport.loadedAt < ttlMs;
-    }
     invalidateSessionExportCache(sessionId) {
         if (!sessionId) {
             return;
         }
-        this.sessionExportCache.delete(sessionId);
-        this.sessionExportInFlight.delete(sessionId);
-        this.sessionSearchMessageCache.delete(sessionId);
+        this.sessionHistory.invalidate(sessionId);
+        this.sessionSearch.invalidateSession(sessionId);
     }
     async getModelsPayload(providerId, forceRefresh = false) {
         const allModels = await this.getAllModelsPayload(forceRefresh);
@@ -3526,7 +3691,7 @@ class SidebarProvider {
         }
         const task = (async () => {
             const models = (await this.isV2Runtime())
-                ? readCachedModelEntries(await this.requestServeJson("/model"))
+                ? (0, sidebarHelpers_1.readCachedModelEntries)(await this.requestServeJson("/model"))
                 : await this.getVerboseModelsPayload().catch(async (error) => {
                     const message = error instanceof Error ? error.message : String(error);
                     (0, diagnostics_1.logWarn)(`models --verbose failed, falling back to models: ${message}`);
@@ -3557,14 +3722,14 @@ class SidebarProvider {
         const configuredModels = this.readConfiguredModelMetadata();
         return (0, parsers_1.parseModelsVerbose)(result.stdout)
             .map((entry) => {
-            const split = splitModel(entry.modelName);
+            const split = (0, sidebarHelpers_1.splitModel)(entry.modelName);
             const discovered = (0, parsers_1.extractModelDefinitionMetadata)(entry.json);
             const configured = configuredModels.get(entry.modelName);
             return {
                 name: entry.modelName,
                 providerID: split?.providerID ?? "",
                 variants: configured?.variants ?? discovered.variants,
-                supportsThinking: hasModelThinkingCapability(entry.json),
+                supportsThinking: (0, sidebarHelpers_1.hasModelThinkingCapability)(entry.json),
                 contextWindow: configured?.contextWindow ?? discovered.contextWindow,
             };
         })
@@ -3595,7 +3760,7 @@ class SidebarProvider {
     }
     readConfiguredProviderLabels() {
         try {
-            const configPath = resolveOpencodeConfigPath();
+            const configPath = (0, sidebarHelpers_1.resolveOpencodeConfigPath)();
             const raw = fs.readFileSync(configPath, "utf8");
             return (0, parsers_1.extractConfiguredProviderLabels)(JSON.parse(raw));
         }
@@ -3605,7 +3770,7 @@ class SidebarProvider {
     }
     readConfiguredModelMetadata() {
         try {
-            const configPath = resolveOpencodeConfigPath();
+            const configPath = (0, sidebarHelpers_1.resolveOpencodeConfigPath)();
             const raw = fs.readFileSync(configPath, "utf8");
             return (0, parsers_1.extractConfiguredModelMetadata)(JSON.parse(raw));
         }
@@ -3683,672 +3848,4 @@ class SidebarProvider {
 exports.SidebarProvider = SidebarProvider;
 SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_MODEL = "opencodeUI.lastSelectedModel";
 SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_AGENT = "opencodeUI.lastSelectedAgent";
-function createInactiveInlineDiffController() {
-    const snapshot = {
-        revision: 0,
-        activeRun: false,
-        files: [],
-    };
-    return {
-        onDidChange: () => ({ dispose: () => undefined }),
-        beginRun: () => ({
-            observe: () => undefined,
-            finish: async () => undefined,
-        }),
-        open: async () => ({
-            ok: false,
-            code: "REVIEW_UNAVAILABLE",
-            message: "Inline Diff is not active in this host.",
-            snapshot,
-        }),
-        resolve: async () => ({
-            ok: false,
-            code: "REVIEW_UNAVAILABLE",
-            message: "Inline Diff is not active in this host.",
-            snapshot,
-        }),
-        dismiss: () => undefined,
-        invalidateAll: () => undefined,
-        getSnapshot: () => snapshot,
-        dispose: () => undefined,
-    };
-}
-function summarizeSessionTitle(message) {
-    const normalized = normalizeTitleSource(message);
-    if (!normalized) {
-        return "New Session";
-    }
-    const withoutCommand = normalized.replace(/^\/\S+\s+/, "").trim();
-    const cleaned = stripTitleNoise(withoutCommand || normalized);
-    const sentence = cleaned.split(/[.!?。！？]/u)[0]?.trim() || cleaned;
-    const maxLength = hasCjk(sentence) ? 18 : 36;
-    const clipped = clipTitle(sentence, maxLength);
-    return clipped || "New Session";
-}
-function resolveNewSessionTitle(payload) {
-    const explicitTitle = typeof payload.title === "string" ? payload.title.trim() : "";
-    if (explicitTitle && explicitTitle !== "New Session") {
-        return explicitTitle;
-    }
-    return summarizeSessionTitle(payload.message);
-}
-function normalizeTitleSource(message) {
-    return message.replace(/\s+/g, " ").trim();
-}
-function stripTitleNoise(message) {
-    return message
-        .replace(/^(?:请帮我|帮我|请你|请|麻烦你|麻烦|我想让你|我需要你|需要你)\s*/u, "")
-        .replace(/^(?:please\s+)?(?:help me\s+(?:to\s+)?)?/iu, "")
-        .replace(/^[#>*\-\d.()\[\]\s]+/u, "")
-        .trim();
-}
-function hasCjk(value) {
-    return /[\u3400-\u9fff\uf900-\ufaff]/u.test(value);
-}
-function clipTitle(value, maxLength) {
-    const chars = [...value];
-    if (chars.length <= maxLength) {
-        return value;
-    }
-    const clipped = chars
-        .slice(0, maxLength)
-        .join("")
-        .replace(/[\s,.;:!?，。；：！？、-]+$/u, "")
-        .trim();
-    if (hasCjk(clipped)) {
-        return clipped.replace(/\s+[A-Za-z0-9_-]+$/u, "").trim();
-    }
-    return clipped;
-}
-function applyRevertToExportMessages(messages, revert) {
-    const revertMessageId = typeof revert?.messageID === "string" ? revert.messageID : undefined;
-    if (!revertMessageId) {
-        return messages;
-    }
-    const revertPartId = typeof revert?.partID === "string" ? revert.partID : undefined;
-    const next = [];
-    for (const message of messages) {
-        const info = isRecord(message.info) ? message.info : undefined;
-        const messageId = typeof info?.id === "string" ? info.id : undefined;
-        if (!messageId) {
-            next.push(message);
-            continue;
-        }
-        if (messageId < revertMessageId) {
-            next.push(message);
-            continue;
-        }
-        if (messageId > revertMessageId) {
-            break;
-        }
-        if (!revertPartId) {
-            break;
-        }
-        const keptParts = [];
-        for (const part of message.parts) {
-            const partRecord = isRecord(part) ? part : undefined;
-            const partId = typeof partRecord?.id === "string" ? partRecord.id : undefined;
-            if (partId === revertPartId) {
-                break;
-            }
-            keptParts.push(part);
-        }
-        next.push({
-            info: message.info,
-            parts: keptParts,
-        });
-        break;
-    }
-    return next;
-}
-function parseSessionMessageRecords(value) {
-    if (!Array.isArray(value)) {
-        throw new Error("OpenCode session messages must be an array.");
-    }
-    return value.map((message, index) => {
-        if (!isRecord(message) || !Array.isArray(message.parts)) {
-            throw new Error(`OpenCode session messages[${String(index)}] must include a parts array.`);
-        }
-        return { info: message.info, parts: message.parts };
-    });
-}
-function readSessionListItem(value) {
-    if (!isRecord(value)) {
-        return [];
-    }
-    if (typeof value.id !== "string" ||
-        typeof value.title !== "string" ||
-        typeof value.updated !== "string" ||
-        typeof value.created !== "string" ||
-        typeof value.projectId !== "string" ||
-        typeof value.directory !== "string") {
-        return [];
-    }
-    if (typeof value.parentID === "string" && value.parentID.length > 0) {
-        return [];
-    }
-    return [
-        {
-            id: value.id,
-            title: value.title,
-            updated: value.updated,
-            created: value.created,
-            projectId: value.projectId,
-            directory: value.directory,
-        },
-    ];
-}
-function readCachedModelEntry(value) {
-    if (!isRecord(value)) {
-        return [];
-    }
-    if (typeof value.name !== "string" ||
-        typeof value.providerID !== "string" ||
-        value.providerID.trim().length === 0) {
-        return [];
-    }
-    const variants = Array.isArray(value.variants)
-        ? value.variants.filter((item) => typeof item === "string")
-        : undefined;
-    return [
-        {
-            name: value.name,
-            providerID: value.providerID,
-            ...(variants && variants.length > 0 ? { variants } : {}),
-            ...(value.supportsThinking === true
-                ? { supportsThinking: true }
-                : {}),
-            ...(typeof value.contextWindow === "number" &&
-                Number.isFinite(value.contextWindow)
-                ? { contextWindow: value.contextWindow }
-                : {}),
-        },
-    ];
-}
-function readCachedModelEntries(value) {
-    return Array.isArray(value) ? value.flatMap(readCachedModelEntry) : [];
-}
-function buildTimelineItems(payload) {
-    const items = [];
-    let pendingUser = null;
-    for (const message of payload.messages) {
-        const info = isRecord(message.info) ? message.info : undefined;
-        const role = typeof info?.role === "string" ? info.role : undefined;
-        const messageId = typeof info?.id === "string" ? info.id : undefined;
-        const created = getCreatedTime(info);
-        if (role === "user" && messageId) {
-            pendingUser = {
-                messageId,
-                created,
-                text: extractUserText(message.parts),
-            };
-            continue;
-        }
-        if (role === "assistant" && pendingUser) {
-            items.push({
-                messageId: pendingUser.messageId,
-                created: pendingUser.created,
-                text: pendingUser.text,
-                assistantText: extractAssistantText(message.parts),
-                toolCount: countPartsByType(message.parts, "tool"),
-                reasoningCount: countPartsByType(message.parts, "reasoning"),
-                stepCount: countStepParts(message.parts),
-            });
-            pendingUser = null;
-        }
-    }
-    if (pendingUser) {
-        items.push({
-            messageId: pendingUser.messageId,
-            created: pendingUser.created,
-            text: pendingUser.text,
-            assistantText: "",
-            toolCount: 0,
-            reasoningCount: 0,
-            stepCount: 0,
-        });
-    }
-    return items;
-}
-function collectUserTimelineTargetsFromItems(items) {
-    return items
-        .filter((item) => item.messageId.trim().length > 0)
-        .map((item) => ({
-        messageId: item.messageId,
-        text: item.text,
-    }));
-}
-function hasAssistantTextInExportMessages(messages) {
-    for (const message of messages) {
-        const info = isRecord(message.info) ? message.info : undefined;
-        if (info?.role !== "assistant") {
-            continue;
-        }
-        if (extractAssistantText(message.parts).length > 0) {
-            return true;
-        }
-    }
-    return false;
-}
-function extractUserText(parts) {
-    const chunks = [];
-    for (const part of parts) {
-        if (!isRecord(part)) {
-            continue;
-        }
-        if (part.type === "text" && typeof part.text === "string") {
-            const text = part.synthetic === true ? "" : part.text.trim();
-            if (text) {
-                chunks.push(text);
-            }
-        }
-    }
-    return chunks.join("\n\n").trim();
-}
-function extractAssistantText(parts) {
-    const chunks = [];
-    for (const part of parts) {
-        if (!isRecord(part)) {
-            continue;
-        }
-        if (part.type === "text" && typeof part.text === "string") {
-            const text = part.text.trim();
-            if (text) {
-                chunks.push(text);
-            }
-        }
-    }
-    return chunks.join("\n\n").trim();
-}
-function countPartsByType(parts, type) {
-    let count = 0;
-    for (const part of parts) {
-        if (isRecord(part) && part.type === type) {
-            count += 1;
-        }
-    }
-    return count;
-}
-function countStepParts(parts) {
-    let count = 0;
-    for (const part of parts) {
-        if (!isRecord(part)) {
-            continue;
-        }
-        if (part.type === "step-start" || part.type === "step-finish") {
-            count += 1;
-        }
-    }
-    return count;
-}
-function getCreatedTime(info) {
-    const time = isRecord(info?.time) ? info.time : undefined;
-    return typeof time?.created === "number" ? time.created : 0;
-}
-function isRecord(value) {
-    return typeof value === "object" && value !== null;
-}
-function splitModel(model) {
-    const slash = model.indexOf("/");
-    if (slash <= 0 || slash >= model.length - 1) {
-        return undefined;
-    }
-    return {
-        providerID: model.slice(0, slash),
-        modelID: model.slice(slash + 1),
-    };
-}
-function hasModelThinkingCapability(json) {
-    if (!isRecord(json) || !isRecord(json.capabilities)) {
-        return false;
-    }
-    return json.capabilities.reasoning === true;
-}
-function normalizeComposerCommands(value) {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-    return value.flatMap((entry) => {
-        if (!isRecord(entry) || typeof entry.name !== "string") {
-            return [];
-        }
-        const name = entry.name.replace(/^\/+/, "").trim();
-        if (!name) {
-            return [];
-        }
-        const source = ["command", "mcp", "skill"].includes(String(entry.source))
-            ? entry.source
-            : undefined;
-        return [
-            {
-                name,
-                description: typeof entry.description === "string"
-                    ? entry.description.trim() || undefined
-                    : undefined,
-                source,
-                hints: Array.isArray(entry.hints)
-                    ? entry.hints.filter((hint) => typeof hint === "string")
-                    : [],
-            },
-        ];
-    });
-}
-function normalizeComposerSkills(value) {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-    return value.flatMap((entry) => {
-        if (!isRecord(entry) || typeof entry.name !== "string") {
-            return [];
-        }
-        const name = entry.name.trim();
-        if (!name) {
-            return [];
-        }
-        return [
-            {
-                name,
-                description: typeof entry.description === "string"
-                    ? entry.description.trim() || undefined
-                    : undefined,
-            },
-        ];
-    });
-}
-function normalizeComposerMcpServers(value) {
-    if (!isRecord(value)) {
-        return [];
-    }
-    return Object.entries(value).map(([name, entry]) => {
-        const record = isRecord(entry) ? entry : undefined;
-        const status = (typeof record?.status === "string" && record.status) ||
-            (typeof record?.type === "string" && record.type) ||
-            (typeof entry === "string" && entry) ||
-            "unknown";
-        const normalizedStatus = status.trim().toLowerCase();
-        const error = typeof record?.error === "string"
-            ? record.error.trim() || undefined
-            : undefined;
-        return {
-            name,
-            status,
-            enabled: ["connected", "ready", "active"].includes(normalizedStatus),
-            ...(error ? { error } : {}),
-        };
-    });
-}
-function uniqueWorkspaceResources(resources) {
-    const seen = new Set();
-    return resources.filter((resource) => {
-        const key = `${resource.kind}:${resource.absolutePath}`;
-        if (seen.has(key)) {
-            return false;
-        }
-        seen.add(key);
-        return true;
-    });
-}
-function scoreWorkspaceResource(resource, query) {
-    const normalizedQuery = query.trim().replace(/\\/g, "/").toLowerCase();
-    const candidate = resource.path.toLowerCase();
-    const basename = candidate.replace(/\/$/, "").split("/").pop() ?? candidate;
-    if (!normalizedQuery) {
-        return resource.kind === "folder" ? 10 : 20;
-    }
-    if (candidate === normalizedQuery || basename === normalizedQuery) {
-        return 0;
-    }
-    if (basename.startsWith(normalizedQuery)) {
-        return 10 + basename.length / 1000;
-    }
-    if (candidate.startsWith(normalizedQuery)) {
-        return 20 + candidate.length / 1000;
-    }
-    const includesAt = candidate.indexOf(normalizedQuery);
-    if (includesAt >= 0) {
-        return 30 + includesAt + candidate.length / 1000;
-    }
-    let queryIndex = 0;
-    for (const character of candidate) {
-        if (character === normalizedQuery[queryIndex]) {
-            queryIndex += 1;
-            if (queryIndex === normalizedQuery.length) {
-                return 50 + candidate.length / 1000;
-            }
-        }
-    }
-    return Number.POSITIVE_INFINITY;
-}
-function isBareWorkspaceFilename(value) {
-    return value.length > 0
-        && !/[\\/]/.test(value)
-        && !path.isAbsolute(value)
-        && !path.win32.isAbsolute(value)
-        && !path.posix.isAbsolute(value);
-}
-function escapeGlobSegment(value) {
-    return value.replace(/[*?\[\]{}]/g, (character) => {
-        if (character === "[") {
-            return "[[]";
-        }
-        if (character === "]") {
-            return "[]]";
-        }
-        return `[${character}]`;
-    });
-}
-function buildWorkspaceSearchGlobs(query) {
-    const literal = query
-        .trim()
-        .replace(/\\/g, "/")
-        .replace(/[*?\[\]{}]/g, "")
-        .replace(/^\/+|\/+$/g, "");
-    if (!literal) {
-        return ["**/*"];
-    }
-    return [
-        "**/*",
-        `**/*${literal}*`,
-        `**/*${literal}*/**/*`,
-    ];
-}
-function uniqueProviderIds(providerIds) {
-    const seen = new Set();
-    const ordered = [];
-    for (const providerID of providerIds) {
-        const normalized = providerID.trim();
-        if (!normalized || seen.has(normalized)) {
-            continue;
-        }
-        seen.add(normalized);
-        ordered.push(normalized);
-    }
-    return ordered;
-}
-function resolveOpencodeConfigPath(env = process.env) {
-    const configured = env.OPENCODE_CONFIG?.trim();
-    if (configured) {
-        return configured;
-    }
-    const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
-    if (xdgConfigHome) {
-        return path.join(xdgConfigHome, "opencode", "opencode.json");
-    }
-    return path.join((0, node_os_1.homedir)(), ".config", "opencode", "opencode.json");
-}
-function isSessionNotFoundError(error) {
-    if (!(error instanceof Error)) {
-        return false;
-    }
-    const message = error.message.toLowerCase();
-    return (message.includes("session not found") || message.includes("notfounderror"));
-}
-function buildPromptParts(message, files, hostKind = "wsl") {
-    const parts = [];
-    for (const filePath of files ?? []) {
-        const absolutePath = normalizePromptFilePath(filePath, hostKind);
-        parts.push({
-            type: "file",
-            url: buildPromptFileUrl(absolutePath, hostKind),
-            filename: getPromptFileName(absolutePath, hostKind),
-            mime: inferPromptFileMime(absolutePath),
-        });
-    }
-    parts.push({ type: "text", text: message });
-    return parts;
-}
-function normalizePromptFilePath(filePath, hostKind = "wsl") {
-    const trimmed = filePath.trim();
-    if (!trimmed) {
-        throw new Error("文件路径为空。");
-    }
-    if (hostKind === "local-windows") {
-        return path.win32.resolve(trimmed);
-    }
-    const wslMatch = /^\\\\wsl(?:\.localhost|\$)\\[^\\]+\\(.+)$/i.exec(trimmed);
-    if (hostKind === "wsl" && wslMatch?.[1]) {
-        return `/${wslMatch[1].replace(/\\/g, "/")}`;
-    }
-    if (isWindowsDrivePath(trimmed) || isWindowsUncPath(trimmed)) {
-        throw new Error("当前宿主无法直接读取 Windows 路径，请选择该宿主文件系统内的文件。");
-    }
-    return path.posix.resolve(trimmed);
-}
-function buildPromptFileUrl(filePath, hostKind) {
-    if (hostKind === "local-windows") {
-        return windowsPathToFileUrl(filePath);
-    }
-    return posixPathToFileUrl(filePath);
-}
-function getPromptFileName(filePath, hostKind) {
-    return hostKind === "local-windows"
-        ? path.win32.basename(filePath)
-        : path.posix.basename(filePath);
-}
-function windowsPathToFileUrl(filePath) {
-    const normalized = path.win32.resolve(filePath);
-    const uncMatch = /^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$/u.exec(normalized);
-    if (uncMatch) {
-        const [, server, share, rest] = uncMatch;
-        const segments = [
-            share,
-            ...(rest ? rest.split(/\\+/u).filter(Boolean) : []),
-        ].map(encodeURIComponent);
-        return `file://${encodeURIComponent(server)}/${segments.join("/")}`;
-    }
-    const driveMatch = /^([A-Za-z]):\\?(.*)$/u.exec(normalized);
-    if (driveMatch) {
-        const [, drive, rest] = driveMatch;
-        const segments = rest.split(/\\+/u).filter(Boolean).map(encodeURIComponent);
-        return `file:///${drive.toUpperCase()}:/${segments.join("/")}`;
-    }
-    return (0, node_url_1.pathToFileURL)(normalized).toString();
-}
-function posixPathToFileUrl(filePath) {
-    const normalized = path.posix.resolve(filePath);
-    const segments = normalized.split("/").map(encodeURIComponent);
-    return `file://${segments.join("/")}`;
-}
-function isWindowsDrivePath(filePath) {
-    return /^[A-Za-z]:[\\/]/u.test(filePath);
-}
-function isWindowsUncPath(filePath) {
-    return /^\\\\/u.test(filePath);
-}
-function decodeTempfileImage(bytesBase64) {
-    const normalized = bytesBase64.replace(/\s+/g, "");
-    if (normalized.length === 0) {
-        throw new Error("图片内容为空。");
-    }
-    if (normalized.length > TEMPFILE_MAX_BASE64_CHARS) {
-        throw new Error(`图片过大，最大支持 ${String(Math.floor(TEMPFILE_MAX_BYTES / 1024 / 1024))}MB。`);
-    }
-    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(normalized) ||
-        normalized.length % 4 === 1) {
-        throw new Error("图片内容不是有效的 base64。");
-    }
-    const bytes = Buffer.from(normalized, "base64");
-    if (bytes.length === 0) {
-        throw new Error("图片内容为空。");
-    }
-    if (bytes.length > TEMPFILE_MAX_BYTES) {
-        throw new Error(`图片过大，最大支持 ${String(Math.floor(TEMPFILE_MAX_BYTES / 1024 / 1024))}MB。`);
-    }
-    return bytes;
-}
-function detectImageMimeType(bytes) {
-    if (bytes.length >= 8 &&
-        bytes
-            .subarray(0, 8)
-            .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
-        return "image/png";
-    }
-    if (bytes.length >= 3 &&
-        bytes[0] === 0xff &&
-        bytes[1] === 0xd8 &&
-        bytes[2] === 0xff) {
-        return "image/jpeg";
-    }
-    if (bytes.length >= 6 &&
-        (bytes.subarray(0, 6).toString("ascii") === "GIF87a" ||
-            bytes.subarray(0, 6).toString("ascii") === "GIF89a")) {
-        return "image/gif";
-    }
-    if (bytes.length >= 12 &&
-        bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
-        bytes.subarray(8, 12).toString("ascii") === "WEBP") {
-        return "image/webp";
-    }
-    return null;
-}
-function isCompatibleImageMime(declaredMime, detectedMime) {
-    if (!declaredMime || declaredMime.trim().length === 0) {
-        return true;
-    }
-    const normalized = declaredMime.trim().toLowerCase();
-    if (normalized === detectedMime) {
-        return true;
-    }
-    return normalized === "image/jpg" && detectedMime === "image/jpeg";
-}
-function sanitizeTempfileName(fileName, mimeType) {
-    const extension = extensionForImageMime(mimeType);
-    const rawBaseName = path.basename(fileName || `pasted-image${extension}`);
-    const withoutExtension = rawBaseName.replace(/\.[^.]*$/u, "");
-    const safeStem = withoutExtension
-        .replace(/[^A-Za-z0-9._-]+/g, "-")
-        .replace(/^[.-]+/g, "")
-        .slice(0, 80) || "pasted-image";
-    return `${safeStem}${extension}`;
-}
-function extensionForImageMime(mimeType) {
-    switch (mimeType) {
-        case "image/png":
-            return ".png";
-        case "image/jpeg":
-            return ".jpg";
-        case "image/gif":
-            return ".gif";
-        case "image/webp":
-            return ".webp";
-        default:
-            return ".bin";
-    }
-}
-function inferPromptFileMime(filePath) {
-    const ext = path.extname(filePath).toLowerCase();
-    switch (ext) {
-        case ".png":
-            return "image/png";
-        case ".jpg":
-        case ".jpeg":
-            return "image/jpeg";
-        case ".gif":
-            return "image/gif";
-        case ".webp":
-            return "image/webp";
-        default:
-            return "text/plain";
-    }
-}
 //# sourceMappingURL=SidebarProvider.js.map

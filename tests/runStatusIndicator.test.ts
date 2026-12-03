@@ -6,7 +6,10 @@ const root = process.cwd()
 
 describe('webview run status indicator', () => {
   it('运行状态固定在顶栏槽位，生命周期变化不再增删独立状态行', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/App.tsx'), 'utf8')
+    const source = [
+      readFileSync(join(root, 'webview-ui/src/App.tsx'), 'utf8'),
+      readFileSync(join(root, 'webview-ui/src/appPresentation.tsx'), 'utf8')
+    ].join('\n')
 
     expect(source).toContain('function RunActivityIndicator')
     expect(source).toContain('function RunStatusDetails')
@@ -30,7 +33,8 @@ describe('webview run status indicator', () => {
     expect(source).toContain('setReviewFiles([])')
     expect(source).toContain('onPointerDownCapture={clearSettledRunIndicator}')
     expect(source).toContain('onKeyDownCapture={clearSettledRunIndicator}')
-    expect(source).toContain('function QuestionBanner')
+    expect(source).toContain("import { QuestionBanner, type PendingQuestionState } from './components/QuestionBanner'")
+    expect(source).not.toContain('function QuestionBanner(')
     expect(source).toContain("type: 'question.reply'")
     expect(source).toContain("type: 'question.reject'")
     expect(source).toContain('<QuestionBanner pending={pendingQuestion} onReply={requestQuestionReply} onReject={requestQuestionReject} />')

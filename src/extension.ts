@@ -3,6 +3,7 @@ import { configureServePortStorage, disposeServeManager, ensureServeRunning, req
 import { initializeDiagnostics, logError, logInfo, logWarn, showDiagnostics } from './diagnostics';
 import { createInlineDiffController } from './inlineDiff';
 import { SidebarProvider } from './webview/SidebarProvider';
+import { registerEditorContextCommands } from './editorContext';
 import type { HostKind } from './shared/protocol';
 
 const LAST_PORT_KEY_PREFIX = 'opencodeUI.serve.lastPort';
@@ -65,6 +66,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     sidebarProvider,
+    ...registerEditorContextCommands((draft) => sidebarProvider.composeEditorTask(draft)),
     vscode.window.registerWebviewViewProvider('opencodeUI.sidebar', sidebarProvider, {
       webviewOptions: {
         retainContextWhenHidden: true

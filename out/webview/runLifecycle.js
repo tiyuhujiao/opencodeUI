@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.BLOCKER_POLL_INTERVAL_MS = void 0;
+exports.BLOCKER_POLL_INTERVAL_MS = exports.recoverV2TurnTerminal = void 0;
 exports.createServeStreamState = createServeStreamState;
 exports.armServeStreamTurn = armServeStreamTurn;
 exports.canCompleteServeStreamTurn = canCompleteServeStreamTurn;
@@ -12,9 +12,12 @@ exports.isRunBlockerSession = isRunBlockerSession;
 exports.hasPendingServeBlockers = hasPendingServeBlockers;
 exports.delay = delay;
 exports.settleServeBlocker = settleServeBlocker;
-exports.recoverV2TurnTerminal = recoverV2TurnTerminal;
 const parsers_1 = require("../bridge/parsers");
-const opencodeV2Form_1 = require("../shared/opencodeV2Form");
+const messageUsage_1 = require("../shared/messageUsage");
+const v2_1 = require("./runLifecycle/v2");
+var v2_2 = require("./runLifecycle/v2");
+Object.defineProperty(exports, "recoverV2TurnTerminal", { enumerable: true, get: function () { return v2_2.recoverV2TurnTerminal; } });
+const runLifecycleUtils_1 = require("./runLifecycleUtils");
 exports.BLOCKER_POLL_INTERVAL_MS = 1500;
 function createServeStreamState() {
     return {
@@ -73,7 +76,7 @@ function dispatchServeEvent(adapter, requestId, sessionId, event, streamState) {
         ? record.properties
         : {};
     if (type === "session.created") {
-        const info = isRecord(properties.info) ? properties.info : properties;
+        const info = (0, runLifecycleUtils_1.isRecord)(properties.info) ? properties.info : properties;
         recordSessionParent(streamState, info.id ?? info.sessionID, info.parentID);
         return { done: false };
     }
@@ -143,6 +146,10 @@ function dispatchServeEvent(adapter, requestId, sessionId, event, streamState) {
         if (usage) {
             adapter.emit({ type: "context.usage", usage });
         }
+        const messageUsage = (0, messageUsage_1.readMessageUsage)(info, messageId ?? undefined);
+        if (messageUsage) {
+            adapter.emit({ type: "message.usage", usage: messageUsage });
+        }
         // OpenCode can publish a final-looking assistant message before its
         // session status reaches idle. Queue turns only advance on that status.
         return { done: false };
@@ -198,11 +205,11 @@ function dispatchServeEvent(adapter, requestId, sessionId, event, streamState) {
 function dispatchV2ServeEvent(adapter, requestId, sessionId, event, streamState) {
     if (!adapter.isCurrentRun(requestId))
         return { done: false };
-    if (!isRecord(event)) {
+    if (!(0, runLifecycleUtils_1.isRecord)(event)) {
         return { done: false };
     }
     const type = typeof event.type === "string" ? event.type : "";
-    const data = isRecord(event.data) ? event.data : {};
+    const data = (0, runLifecycleUtils_1.isRecord)(event.data) ? event.data : {};
     if (type === "session.created") {
         recordSessionParent(streamState, data.sessionID, data.parentID);
         return { done: false };
@@ -228,8 +235,8 @@ function dispatchV2ServeEvent(adapter, requestId, sessionId, event, streamState)
     }
     if (type === "session.inbox.enqueued") {
         const messageID = typeof data.inboxID === "string" ? data.inboxID : undefined;
-        const item = isRecord(data.item) ? data.item : undefined;
-        const payload = isRecord(item?.payload) ? item.payload : undefined;
+        const item = (0, runLifecycleUtils_1.isRecord)(data.item) ? data.item : undefined;
+        const payload = (0, runLifecycleUtils_1.isRecord)(item?.payload) ? item.payload : undefined;
         const text = typeof payload?.text === "string" ? payload.text : undefined;
         if (messageID) {
             adapter.onUserMessage?.({
@@ -258,12 +265,12 @@ function dispatchV2ServeEvent(adapter, requestId, sessionId, event, streamState)
         return { done: true, stopped: true };
     }
     if (type === "session.execution.failed") {
-        const message = sessionErrorMessage(data.error) ?? "运行失败。";
+        const message = (0, v2_1.sessionErrorMessage)(data.error) ?? "运行失败。";
         adapter.emit({ type: "error", error: message });
         return { done: true, error: message };
     }
     if (type === "session.status" || type === "session.idle") {
-        const status = isRecord(data.status) ? data.status : null;
+        const status = (0, runLifecycleUtils_1.isRecord)(data.status) ? data.status : null;
         const statusType = type === "session.idle"
             ? "idle"
             : typeof status?.type === "string"
@@ -295,9 +302,15 @@ function dispatchV2ServeEvent(adapter, requestId, sessionId, event, streamState)
         return { done: false };
     }
     if (type === "session.step.ended" || type === "session.step.failed") {
-        const usage = v2ContextUsage(data);
+        const usage = (0, v2_1.v2ContextUsage)(data);
         if (usage) {
             adapter.emit({ type: "context.usage", usage });
+        }
+        const messageUsage = typeof data.assistantMessageID === "string"
+            ? (0, messageUsage_1.readMessageUsage)(data, data.assistantMessageID, data.model)
+            : undefined;
+        if (messageUsage) {
+            adapter.emit({ type: "message.usage", usage: messageUsage });
         }
         // A step failure may be retried. session.execution.failed is the
         // terminal signal, so keep the run alive here.
@@ -306,7 +319,7 @@ function dispatchV2ServeEvent(adapter, requestId, sessionId, event, streamState)
     if (type === "session.text.started" ||
         type === "session.reasoning.started") {
         const kind = type.includes("reasoning") ? "reasoning" : "text";
-        const key = v2ContentKey(data, kind);
+        const key = (0, v2_1.v2ContentKey)(data, kind);
         if (key) {
             // A retried step reuses the same assistant message and ordinal, so a
             // repeated start means the previous attempt's text must be replaced
@@ -330,7 +343,7 @@ function dispatchV2ServeEvent(adapter, requestId, sessionId, event, streamState)
     if (type === "session.text.delta" ||
         type === "session.reasoning.delta") {
         const kind = type.includes("reasoning") ? "reasoning" : "text";
-        const key = v2ContentKey(data, kind);
+        const key = (0, v2_1.v2ContentKey)(data, kind);
         const delta = typeof data.delta === "string" ? data.delta : "";
         if (!key || delta.length === 0) {
             return { done: false };
@@ -349,7 +362,7 @@ function dispatchV2ServeEvent(adapter, requestId, sessionId, event, streamState)
     if (type === "session.text.ended" ||
         type === "session.reasoning.ended") {
         const kind = type.includes("reasoning") ? "reasoning" : "text";
-        const key = v2ContentKey(data, kind);
+        const key = (0, v2_1.v2ContentKey)(data, kind);
         const text = typeof data.text === "string" ? data.text : "";
         if (!key || text.length === 0) {
             return { done: false };
@@ -405,7 +418,7 @@ function dispatchV2ServeEvent(adapter, requestId, sessionId, event, streamState)
         return { done: false };
     }
     if (type.startsWith("session.tool.")) {
-        const emitted = v2ToolEvent(data, type, event, streamState);
+        const emitted = (0, v2_1.v2ToolEvent)(data, type, event, streamState);
         if (emitted) {
             streamState.turnLive = true;
             adapter.emit(emitted);
@@ -433,7 +446,7 @@ function dispatchV2ServeEvent(adapter, requestId, sessionId, event, streamState)
         return { done: false };
     }
     if (type === "form.created") {
-        const question = v2FormQuestion(data.form);
+        const question = (0, v2_1.v2FormQuestion)(data.form);
         if (question &&
             acceptBlockerSession(adapter, requestId, sessionId, question.sessionId, streamState)) {
             surfacePendingQuestion(adapter, question, streamState);
@@ -458,7 +471,7 @@ function markServeTurnLive(type, properties, sessionId, streamState) {
         return;
     }
     if (type === "message.updated") {
-        const info = isRecord(properties.info) ? properties.info : null;
+        const info = (0, runLifecycleUtils_1.isRecord)(properties.info) ? properties.info : null;
         if (info?.role === "assistant") {
             streamState.turnLive = true;
         }
@@ -468,7 +481,7 @@ function markServeTurnLive(type, properties, sessionId, streamState) {
         return;
     }
     if (type === "session.status") {
-        const status = isRecord(properties.status) ? properties.status : null;
+        const status = (0, runLifecycleUtils_1.isRecord)(properties.status) ? properties.status : null;
         if (status?.type !== "idle") {
             streamState.turnLive = true;
         }
@@ -477,17 +490,17 @@ function markServeTurnLive(type, properties, sessionId, streamState) {
     streamState.turnLive = true;
 }
 function normalizeContextUsage(info) {
-    const metadata = isRecord(info.metadata) ? info.metadata : undefined;
-    const assistant = isRecord(metadata?.assistant)
+    const metadata = (0, runLifecycleUtils_1.isRecord)(info.metadata) ? info.metadata : undefined;
+    const assistant = (0, runLifecycleUtils_1.isRecord)(metadata?.assistant)
         ? metadata.assistant
         : info;
-    const tokens = isRecord(assistant.tokens) ? assistant.tokens : undefined;
+    const tokens = (0, runLifecycleUtils_1.isRecord)(assistant.tokens) ? assistant.tokens : undefined;
     if (!tokens) {
         return null;
     }
-    const cache = isRecord(tokens.cache) ? tokens.cache : undefined;
-    const input = toNonNegativeFiniteNumber(tokens.input);
-    const cacheRead = toNonNegativeFiniteNumber(cache?.read);
+    const cache = (0, runLifecycleUtils_1.isRecord)(tokens.cache) ? tokens.cache : undefined;
+    const input = (0, runLifecycleUtils_1.toNonNegativeFiniteNumber)(tokens.input);
+    const cacheRead = (0, runLifecycleUtils_1.toNonNegativeFiniteNumber)(cache?.read);
     if (input === undefined && cacheRead === undefined) {
         return null;
     }
@@ -497,11 +510,6 @@ function normalizeContextUsage(info) {
         usedTokens: (input ?? 0) + (cacheRead ?? 0),
         ...(providerId && modelId ? { model: `${providerId}/${modelId}` } : {}),
     };
-}
-function toNonNegativeFiniteNumber(value) {
-    return typeof value === "number" && Number.isFinite(value) && value >= 0
-        ? value
-        : undefined;
 }
 function pollServeBlockers(adapter, requestId, sessionId, streamState) {
     if (streamState.blockerPoll)
@@ -594,7 +602,7 @@ async function resolveBlockerAncestry(adapter, root, blocker, state) {
         visited.add(id);
         if (!state.sessionParents.has(id)) {
             const info = await adapter.requestServeJson(`/session/${encodeURIComponent(id)}`);
-            if (!isRecord(info) || info.id !== id)
+            if (!(0, runLifecycleUtils_1.isRecord)(info) || info.id !== id)
                 throw new Error("Session ancestry unavailable.");
             recordSessionParent(state, info.id, info.parentID);
         }
@@ -689,228 +697,6 @@ function settleServeBlocker(adapter, kind, id, state) {
     else
         settlePendingQuestion(adapter, id, state);
 }
-function v2ContentKey(data, kind) {
-    const messageID = typeof data.assistantMessageID === "string"
-        ? data.assistantMessageID
-        : null;
-    const ordinal = typeof data.ordinal === "number" && Number.isFinite(data.ordinal)
-        ? data.ordinal
-        : null;
-    return messageID && ordinal !== null
-        ? `${messageID}:${kind}:${String(ordinal)}`
-        : null;
-}
-function v2ContextUsage(data) {
-    const tokens = isRecord(data.tokens) ? data.tokens : undefined;
-    if (!tokens) {
-        return null;
-    }
-    const cache = isRecord(tokens.cache) ? tokens.cache : undefined;
-    const input = typeof tokens.input === "number" && Number.isFinite(tokens.input)
-        ? tokens.input
-        : 0;
-    const cacheRead = typeof cache?.read === "number" && Number.isFinite(cache.read)
-        ? cache.read
-        : 0;
-    const model = isRecord(data.model) ? data.model : undefined;
-    const providerID = typeof model?.providerID === "string" ? model.providerID : undefined;
-    const modelID = typeof model?.id === "string" ? model.id : undefined;
-    return {
-        usedTokens: input + cacheRead,
-        ...(providerID && modelID ? { model: `${providerID}/${modelID}` } : {}),
-    };
-}
-function sessionErrorMessage(value) {
-    if (typeof value === "string" && value.trim()) {
-        return value.trim();
-    }
-    if (!isRecord(value)) {
-        return null;
-    }
-    const message = typeof value.message === "string"
-        ? value.message
-        : typeof value.type === "string"
-            ? value.type
-            : undefined;
-    return message?.trim() || null;
-}
-function recoverV2TurnTerminal(value, baseline) {
-    if (!baseline || !Array.isArray(value))
-        return undefined;
-    let currentTurn = false;
-    let terminal;
-    for (const message of value) {
-        if (!isRecord(message) || !isRecord(message.info))
-            continue;
-        const info = message.info;
-        if (typeof info.id !== "string" || baseline.has(info.id))
-            continue;
-        if (info.role === "user") {
-            currentTurn = true;
-            terminal = undefined;
-        }
-        if (currentTurn && info.type === "idle" &&
-            (info.outcome === "succeeded" || info.outcome === "failed" || info.outcome === "interrupted")) {
-            const error = sessionErrorMessage(info.error);
-            terminal = { outcome: info.outcome, ...(error ? { error } : {}) };
-        }
-    }
-    return terminal;
-}
-function v2ToolEvent(data, type, event, streamState) {
-    const messageID = typeof data.assistantMessageID === "string"
-        ? data.assistantMessageID
-        : null;
-    const toolID = typeof data.id === "string" ? data.id : null;
-    if (!messageID || !toolID) {
-        return null;
-    }
-    const previous = streamState.v2Tools.get(toolID);
-    let name = typeof data.name === "string" && data.name.trim()
-        ? data.name.trim()
-        : previous?.name ?? "tool";
-    let input = previous?.input ?? {};
-    let metadata = previous?.metadata;
-    let status = previous?.status ?? "pending";
-    if (type === "session.tool.input.started" && typeof data.name === "string") {
-        name = data.name;
-    }
-    else if (type === "session.tool.input.delta") {
-        const raw = typeof data.delta === "string"
-            ? `${typeof input === "string" ? input : ""}${data.delta}`
-            : input;
-        input = raw;
-        status = "pending";
-    }
-    else if (type === "session.tool.input.ended") {
-        input = typeof data.text === "string" ? data.text : input;
-        status = "pending";
-    }
-    else if (type === "session.tool.called") {
-        input = data.input ?? input;
-        status = data.executed === false ? "pending" : "running";
-    }
-    else if (type === "session.tool.progress") {
-        metadata = isRecord(data.metadata) ? data.metadata : metadata;
-        status = "running";
-    }
-    else if (type === "session.tool.success") {
-        input = data.input ?? input;
-        metadata = isRecord(data.metadata) ? data.metadata : metadata;
-        status = "completed";
-    }
-    else if (type === "session.tool.failed") {
-        input = data.input ?? input;
-        metadata = isRecord(data.metadata) ? data.metadata : metadata;
-        status = "error";
-    }
-    streamState.v2Tools.set(toolID, {
-        messageID,
-        name,
-        input,
-        metadata,
-        status,
-    });
-    const raw = {
-        id: toolID,
-        callID: toolID,
-        type: "tool",
-        sessionID: data.sessionID,
-        messageID,
-        tool: name,
-        name,
-        executed: data.executed,
-        state: {
-            status,
-            input,
-            ...(metadata ? { metadata } : {}),
-            ...(type === "session.tool.success"
-                ? { output: v2ContentText(data.content) }
-                : {}),
-            ...(type === "session.tool.failed"
-                ? {
-                    error: sessionErrorMessage(data.error) ??
-                        "Tool execution failed.",
-                }
-                : {}),
-        },
-        time: {
-            created: typeof previous === "undefined" &&
-                typeof event.created === "number"
-                ? event.created
-                : undefined,
-        },
-    };
-    return {
-        type: "part",
-        part: {
-            type: "tool",
-            toolName: name,
-            status,
-            raw,
-        },
-    };
-}
-function v2ContentText(value) {
-    if (typeof value === "string") {
-        return value;
-    }
-    if (!Array.isArray(value)) {
-        return undefined;
-    }
-    const text = value
-        .flatMap((part) => isRecord(part) && typeof part.text === "string" ? [part.text] : [])
-        .join("\n");
-    return text || undefined;
-}
-function v2FormQuestion(value) {
-    const form = (0, opencodeV2Form_1.parseV2Form)(value);
-    return form ? {
-        type: "question", questionId: form.id, sessionId: form.sessionID,
-        questions: (0, opencodeV2Form_1.v2LegacyQuestions)(form), form,
-    } : null;
-}
-function normalizeQuestionInfoList(value) {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-    return value.flatMap((item) => {
-        if (typeof item !== "object" || item === null) {
-            return [];
-        }
-        const record = item;
-        if (typeof record.header !== "string" ||
-            typeof record.question !== "string" ||
-            !Array.isArray(record.options)) {
-            return [];
-        }
-        const options = record.options.flatMap((option) => {
-            if (typeof option !== "object" || option === null) {
-                return [];
-            }
-            const optionRecord = option;
-            if (typeof optionRecord.label !== "string" ||
-                typeof optionRecord.description !== "string") {
-                return [];
-            }
-            return [
-                {
-                    label: optionRecord.label,
-                    description: optionRecord.description,
-                },
-            ];
-        });
-        return [
-            {
-                header: record.header,
-                question: record.question,
-                options,
-                multiple: typeof record.multiple === "boolean" ? record.multiple : undefined,
-                custom: typeof record.custom === "boolean" ? record.custom : undefined,
-            },
-        ];
-    });
-}
 function normalizePermissionRequestList(value) {
     if (!Array.isArray(value)) {
         return [];
@@ -969,11 +755,11 @@ function normalizeQuestionRequest(value) {
     }
     const record = value;
     if (record.form !== undefined)
-        return v2FormQuestion(record.form);
+        return (0, v2_1.v2FormQuestion)(record.form);
     if (typeof record.id !== "string" || typeof record.sessionID !== "string") {
         return null;
     }
-    const questions = normalizeQuestionInfoList(record.questions);
+    const questions = (0, v2_1.normalizeQuestionInfoList)(record.questions);
     if (questions.length === 0) {
         return null;
     }
@@ -1126,7 +912,7 @@ function extractEventErrorMessage(value, visited = new Set()) {
     if (typeof value === "string") {
         return stripAnsi(value).trim() || null;
     }
-    if (!isRecord(value)) {
+    if (!(0, runLifecycleUtils_1.isRecord)(value)) {
         return null;
     }
     if (visited.has(value)) {
@@ -1159,8 +945,5 @@ function extractEventErrorMessage(value, visited = new Set()) {
 }
 function stripAnsi(value) {
     return value.replace(new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g"), "");
-}
-function isRecord(value) {
-    return typeof value === "object" && value !== null;
 }
 //# sourceMappingURL=runLifecycle.js.map

@@ -1,0 +1,320 @@
+.resource-dialog.resource-dialog--configured {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+.resource-dialog__heading .dialog__title {
+  margin: 0;
+}
+
+.resource-dialog__tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.25rem;
+  padding: 0.42rem 0.55rem;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+
+.resource-dialog__tabs button,
+.resource-config__scopes button {
+  min-width: 0;
+  min-height: 1.8rem;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ui-text-muted);
+  padding: 0.3rem 0.35rem;
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.resource-dialog__tabs button[aria-selected="true"],
+.resource-config__scopes button[aria-pressed="true"] {
+  background: var(--ui-button-hover-bg);
+  color: var(--ui-text);
+}
+
+.resource-dialog__tabs button:hover,
+.resource-config__scopes button:hover:not(:disabled) {
+  color: var(--ui-text);
+}
+
+.resource-dialog__tabs button:focus-visible,
+.resource-config__scopes button:focus-visible {
+  outline: 1px solid var(--ui-accent);
+  outline-offset: -1px;
+}
+
+.resource-config__scopes button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.resource-dialog__content {
+  display: grid;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.resource-config {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+}
+
+.resource-config__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  padding: 0.4rem 0.55rem;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+
+.resource-config__scopes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  min-width: 0;
+  flex: 1;
+  gap: 0.1rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.resource-config__new,
+.resource-config__sourceActions .icon-button {
+  flex: 0 0 1.8rem;
+}
+
+.resource-config__body {
+  min-height: 5rem;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  padding: 0.35rem 0.55rem 0.6rem;
+}
+
+.resource-config__source {
+  min-width: 0;
+  padding: 0.4rem 0;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+
+.resource-config__source:last-child {
+  border-bottom: 0;
+}
+
+.resource-config__sourceRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.resource-config__sourceMain {
+  min-width: 0;
+  display: grid;
+  gap: 0.22rem;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ui-text);
+  padding: 0.25rem 0.2rem;
+  text-align: left;
+  font: inherit;
+}
+
+button.resource-config__sourceMain {
+  cursor: pointer;
+}
+
+button.resource-config__sourceMain:hover:not(:disabled),
+button.resource-config__sourceMain:focus-visible {
+  background: var(--ui-button-hover-bg);
+}
+
+button.resource-config__sourceMain:disabled {
+  cursor: wait;
+}
+
+.resource-config__name {
+  font-size: 0.8rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.resource-config__path {
+  color: var(--ui-text-muted);
+  font-size: 0.71rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.resource-config__sourceActions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 0.05rem;
+}
+
+.resource-config__sourceStatus,
+.resource-config__notice,
+.resource-config__result {
+  display: block;
+  margin: 0.25rem 0.2rem;
+  color: var(--ui-text-muted);
+  font-size: 0.72rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.resource-config__validation {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+  padding: 0.18rem 0.2rem;
+  font-size: 0.72rem;
+  line-height: 1.45;
+}
+
+.resource-config__valid {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: var(--ui-done);
+}
+
+.resource-config__unsaved {
+  color: var(--ui-warning-text);
+}
+
+.resource-config__diagnostics {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.resource-config__diagnostics button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.42rem;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ui-danger);
+  padding: 0.2rem 0.15rem;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.resource-config__diagnostics button:hover:not(:disabled) {
+  background: var(--ui-danger-bg);
+}
+
+.resource-config__diagnostics button > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.resource-config__diagnosticLocation {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.resource-config__error {
+  margin: 0.3rem 0.2rem;
+  color: var(--ui-danger);
+  font-size: 0.74rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.resource-config__form {
+  display: grid;
+  gap: 0.7rem;
+  padding: 0.35rem 0.2rem 0.55rem;
+}
+
+.resource-config__formHeading {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.resource-config__formHeading h3 {
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.resource-config__field {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+  color: var(--ui-text-muted);
+  font-size: 0.74rem;
+}
+
+.resource-config__field input,
+.resource-config__field select {
+  width: 100%;
+  min-width: 0;
+  min-height: 1.95rem;
+  box-sizing: border-box;
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  background: var(--ui-input-bg, var(--ui-bg));
+  color: var(--ui-text);
+  padding: 0.35rem 0.45rem;
+  font: inherit;
+}
+
+.resource-config__field input:focus-visible,
+.resource-config__field select:focus-visible {
+  outline: 1px solid var(--ui-accent);
+  outline-offset: -1px;
+}
+
+.resource-config__formActions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.resource-config__formActions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  width: 7rem;
+  max-width: 100%;
+  min-height: 1.95rem;
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  background: var(--ui-button-bg);
+  color: var(--ui-text);
+  padding: 0.35rem 0.6rem;
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.resource-config__formActions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.resource-config__spinner {
+  flex: 0 0 auto;
+  animation: codex-control-spin 0.85s linear infinite;
+}

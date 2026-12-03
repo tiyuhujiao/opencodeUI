@@ -18,7 +18,10 @@ describe('Codex-like composer experience', () => {
   });
 
   it('显示真实 12px context 圆环和 Codex 风格悬浮用量信息', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/App.tsx'), 'utf8');
+    const source = [
+      readFileSync(join(root, 'webview-ui/src/App.tsx'), 'utf8'),
+      readFileSync(join(root, 'webview-ui/src/appPresentation.tsx'), 'utf8')
+    ].join('\n');
     const styles = readFileSync(join(root, 'webview-ui/src/styles.css'), 'utf8');
 
     expect(source).toContain('width="12" height="12" viewBox="0 0 12 12"');

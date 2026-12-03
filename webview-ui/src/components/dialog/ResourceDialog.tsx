@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Bot, BrainCircuit, Check, LoaderCircle, RefreshCw, Server, Sparkles, X } from 'lucide-react'
 import type {
   AgentSummary,
@@ -7,6 +7,9 @@ import type {
 } from '../../../../src/shared/protocol'
 import { useI18n } from '../../i18n'
 import { getAgentLabel, getSelectableAgents } from '../../agentOptions'
+import { useResourceConfiguration } from '../../useResourceConfiguration'
+import { ResourceConfigurationPanel } from './ResourceConfigurationPanel'
+import './resourceConfiguration.css'
 
 export type ResourceDialogKind = 'mcp' | 'skills' | 'agents' | 'thinking'
 
@@ -54,47 +57,110 @@ function ResourceKindIcon({ kind }: { kind: ResourceDialogKind }) {
 export function ResourceDialog(props: ResourceDialogProps) {
   const { t } = useI18n()
   const { kind, onClose } = props
-  const refreshing = kind === 'agents' ? props.agentsLoading === true : props.refreshing
+  const dialogId = useId()
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const resourcesTabRef = useRef<HTMLButtonElement | null>(null)
+  const configurationTabRef = useRef<HTMLButtonElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  const [view, setView] = useState<{ kind: ResourceDialogKind | null; page: 'resources' | 'configuration' }>({
+    kind: null,
+    page: 'resources'
+  })
+  const page = view.kind === kind ? view.page : 'resources'
+  const configuration = useResourceConfiguration(kind && kind !== 'thinking' && page === 'configuration' ? kind : null)
+  const refreshing = page === 'configuration'
+    ? configuration.state.loading
+    : kind === 'agents' ? props.agentsLoading === true : props.refreshing
+  const refreshDisabled = refreshing || (page === 'configuration' && (configuration.state.action !== null || configuration.state.creating))
+
+  useEffect(() => setView({ kind, page: 'resources' }), [kind])
 
   useEffect(() => {
     if (!kind) {
       return
     }
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const frame = window.requestAnimationFrame(() => {
+      const target = resourcesTabRef.current ?? dialogRef.current?.querySelector<HTMLElement>('button:not([disabled])')
+      target?.focus({ preventScroll: true })
+    })
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
-        onClose()
+        event.stopImmediatePropagation()
+        onCloseRef.current()
+        return
+      }
+      if (event.key !== 'Tab') {
+        return
+      }
+      const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]):not([tabindex="-1"]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      ) ?? []).filter((element) => element.getClientRects().length > 0)
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (!first || !last) {
+        event.preventDefault()
+        dialogRef.current?.focus()
+        return
+      }
+      const activeElement = document.activeElement
+      if (!dialogRef.current?.contains(activeElement) || (event.shiftKey ? activeElement === first : activeElement === last)) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        const target = event.shiftKey ? last : first
+        target.focus({ preventScroll: true })
       }
     }
     window.addEventListener('keydown', onKeyDown, { capture: true })
-    return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
-  }, [kind, onClose])
+    return () => {
+      window.cancelAnimationFrame(frame)
+      window.removeEventListener('keydown', onKeyDown, { capture: true })
+      if (previousFocus?.isConnected) {
+        previousFocus.focus({ preventScroll: true })
+      }
+    }
+  }, [kind])
 
   if (!kind) {
     return null
   }
 
+  const selectPage = (next: 'resources' | 'configuration') => {
+    setView({ kind, page: next })
+    const target = next === 'resources' ? resourcesTabRef.current : configurationTabRef.current
+    target?.focus({ preventScroll: true })
+  }
+
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-label={t(titles[kind])}>
-      <button type="button" className="overlay__backdrop" onClick={onClose} aria-label={t('Close')} />
-      <div className="dialog resource-dialog">
+    <div className="overlay">
+      <button type="button" className="overlay__backdrop" tabIndex={-1} onClick={onClose} aria-label={t('Close')} />
+      <div
+        ref={dialogRef}
+        className={`dialog resource-dialog${kind === 'thinking' ? '' : ' resource-dialog--configured'}`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={`${dialogId}-title`}
+        tabIndex={-1}
+      >
         <header className="dialog__header">
           <div className="resource-dialog__heading">
             <span className={`resource-dialog__kindIcon resource-dialog__kindIcon--${kind}`} aria-hidden="true">
               <ResourceKindIcon kind={kind} />
             </span>
-            <div className="dialog__title">{t(titles[kind])}</div>
+            <h2 className="dialog__title" id={`${dialogId}-title`}>{t(titles[kind])}</h2>
           </div>
           <div className="resource-dialog__headerActions">
             {(kind === 'mcp' || kind === 'skills' || kind === 'agents') ? (
               <button
                 type="button"
                 className={`icon-button resource-dialog__refresh${refreshing ? ' is-loading' : ''}`}
-                onClick={props.onRefresh}
+                onClick={page === 'configuration' ? configuration.refresh : props.onRefresh}
                 aria-label={refreshing ? t('Refreshing') : t('Refresh')}
                 aria-busy={refreshing}
                 title={refreshing ? t('Refreshing') : t('Refresh')}
-                disabled={refreshing}
+                disabled={refreshDisabled}
               >
                 <RefreshCw size={14} strokeWidth={1.8} />
               </button>
@@ -105,10 +171,50 @@ export function ResourceDialog(props: ResourceDialogProps) {
           </div>
         </header>
 
-        {kind === 'mcp' ? <McpList {...props} /> : null}
-        {kind === 'skills' ? <SkillList {...props} /> : null}
-        {kind === 'agents' ? <AgentList {...props} /> : null}
-        {kind === 'thinking' ? <ThinkingList {...props} /> : null}
+        {kind !== 'thinking' ? (
+          <div className="resource-dialog__tabs" role="tablist" aria-label={t('Resource view')}>
+            {(['resources', 'configuration'] as const).map((tab) => (
+              <button
+                key={tab}
+                ref={tab === 'resources' ? resourcesTabRef : configurationTabRef}
+                type="button"
+                role="tab"
+                id={`${dialogId}-${tab}-tab`}
+                aria-controls={`${dialogId}-${tab}-panel`}
+                aria-selected={page === tab}
+                tabIndex={page === tab ? 0 : -1}
+                onClick={() => selectPage(tab)}
+                onKeyDown={(event) => {
+                  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                    event.preventDefault()
+                    selectPage(tab === 'resources' ? 'configuration' : 'resources')
+                  } else if (event.key === 'Home' || event.key === 'End') {
+                    event.preventDefault()
+                    selectPage(event.key === 'Home' ? 'resources' : 'configuration')
+                  }
+                }}
+              >
+                {t(tab === 'resources' ? 'Resources' : 'Configuration')}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        {kind === 'thinking' ? <ThinkingList {...props} /> : (
+          <div
+            className="resource-dialog__content"
+            role="tabpanel"
+            id={`${dialogId}-${page}-panel`}
+            aria-labelledby={`${dialogId}-${page}-tab`}
+          >
+            {page === 'configuration' ? <ResourceConfigurationPanel kind={kind} controls={configuration} /> : (
+              <>
+                {kind === 'mcp' ? <McpList {...props} /> : null}
+                {kind === 'skills' ? <SkillList {...props} /> : null}
+                {kind === 'agents' ? <AgentList {...props} /> : null}
+              </>
+            )}
+          </div>
+        )}
       </div>
     </div>
   )

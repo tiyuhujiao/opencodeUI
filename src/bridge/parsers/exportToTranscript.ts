@@ -1,4 +1,6 @@
 import { ExportJsonParseError, type ExportMessage, type ExportPayload } from './exportJson';
+import { readMessageUsage } from '../../shared/messageUsage';
+import type { MessageUsage } from '../../shared/protocol';
 
 export type TranscriptRole = 'user' | 'assistant' | 'unknown';
 
@@ -40,6 +42,7 @@ export type TranscriptMessage = {
     usedTokens: number;
     model?: string;
   };
+  messageUsage?: MessageUsage[];
 };
 
 export function exportToTranscript(payload: ExportPayload): TranscriptMessage[] {
@@ -49,14 +52,17 @@ export function exportToTranscript(payload: ExportPayload): TranscriptMessage[] 
     const completed = resolveCompleted(message.info);
     const finish = resolveFinish(message.info);
     const contextUsage = resolveContextUsage(message.info);
+    const role = resolveRole(message.info);
+    const messageUsage = role === 'assistant' ? readMessageUsage(message.info, id) : undefined;
     return {
       ...(id ? { id } : {}),
       ...(created !== undefined ? { created } : {}),
       ...(completed !== undefined ? { completed } : {}),
       ...(finish ? { finish } : {}),
-      role: resolveRole(message.info),
+      role,
       parts: message.parts.map((part) => mapPart(part, id)),
-      ...(contextUsage ? { contextUsage } : {})
+      ...(contextUsage ? { contextUsage } : {}),
+      ...(messageUsage ? { messageUsage: [messageUsage] } : {})
     };
   });
 }

@@ -7,6 +7,7 @@ import {
   isFinalAssistantResponse,
   isTransientServeError,
   mergeLocalImageParts,
+  mergeLocalMessageUsage,
   mergeLocalRunErrors,
   preserveContextUsage,
   upsertPendingSessionSummary
@@ -355,5 +356,163 @@ describe('webview transcript state helpers', () => {
   it('空会话仍允许以零值初始化 context 圆环', () => {
     expect(preserveContextUsage(undefined, { usedTokens: 0, model: 'cpa/gpt-5' }))
       .toEqual({ usedTokens: 0, model: 'cpa/gpt-5' });
+  });
+});
+
+describe('live usage preservation during history export', () => {
+  it('distributes a combined live ledger to matching native messages without using array positions', () => {
+    const local: TranscriptMessage[] = [
+      {
+        role: 'assistant',
+        parts: [{ type: 'text', text: 'live combined response' }],
+        messageUsage: [
+          { messageId: 'step-1', inputTokens: 100, outputTokens: 20, cost: 0.01 },
+          { messageId: 'step-2', inputTokens: 200, outputTokens: 30, cost: 0.02 }
+        ]
+      }
+    ];
+    const exported: TranscriptMessage[] = [
+      { id: 'user', role: 'user', parts: [] },
+      { id: 'step-2', role: 'assistant', parts: [{ type: 'text', text: 'second' }] },
+      { id: 'step-1', role: 'assistant', parts: [{ type: 'text', text: 'first' }] }
+    ];
+
+    const merged = mergeLocalMessageUsage(local, exported);
+    expect(merged).toHaveLength(3);
+    expect(merged[0]?.messageUsage).toBeUndefined();
+    expect(merged[1]?.messageUsage).toEqual([local[0]?.messageUsage?.[1]]);
+    expect(merged[2]?.messageUsage).toEqual([local[0]?.messageUsage?.[0]]);
+    expect(merged[1]?.parts).toEqual(exported[1]?.parts);
+  });
+
+  it('uses explicit exported zero as authoritative while filling only missing fields', () => {
+    const local: TranscriptMessage[] = [{
+      role: 'assistant', parts: [],
+      messageUsage: [{
+        messageId: 'native', model: 'provider/model', inputTokens: 100,
+        outputTokens: 20, cacheReadTokens: 40, cacheWriteTokens: 5, cost: 0.1
+      }]
+    }];
+    const exported: TranscriptMessage[] = [{
+      id: 'native', role: 'assistant', parts: [{ type: 'text', text: 'complete' }],
+      messageUsage: [{ messageId: 'native', inputTokens: 120, outputTokens: 0, cost: 0 }]
+    }];
+
+    expect(mergeLocalMessageUsage(local, exported)[0]?.messageUsage).toEqual([{
+      messageId: 'native', model: 'provider/model', inputTokens: 120,
+      outputTokens: 0, cacheReadTokens: 40, cacheWriteTokens: 5, cost: 0
+    }]);
+  });
+
+  it('does not revive reverted native ids or guess identity for an idless export', () => {
+    const local: TranscriptMessage[] = [{
+      role: 'assistant', parts: [],
+      messageUsage: [
+        { messageId: 'surviving', inputTokens: 10 },
+        { messageId: 'reverted', inputTokens: 999, cost: 5 }
+      ]
+    }];
+    const exported: TranscriptMessage[] = [
+      { id: 'surviving', role: 'assistant', parts: [] },
+      { role: 'assistant', parts: [{ type: 'text', text: 'no native id' }] }
+    ];
+
+    const merged = mergeLocalMessageUsage(local, exported);
+    expect(merged.map((message) => message.id)).toEqual(['surviving', undefined]);
+    expect(merged[0]?.messageUsage).toEqual([{ messageId: 'surviving', inputTokens: 10 }]);
+    expect(merged[1]?.messageUsage).toBeUndefined();
+    expect(mergeLocalMessageUsage(local, [])).toEqual([]);
+  });
+
+  it('can match an existing exported ledger id and never attaches assistant costs to users', () => {
+    const local: TranscriptMessage[] = [
+      {
+        role: 'user', parts: [],
+        messageUsage: [{ messageId: 'user-only', inputTokens: 999 }]
+      },
+      {
+        role: 'assistant', parts: [],
+        messageUsage: [{ messageId: 'native', inputTokens: 10, cost: 0.1 }]
+      }
+    ];
+    const exported: TranscriptMessage[] = [
+      { id: 'native', role: 'user', parts: [] },
+      { role: 'assistant', parts: [], messageUsage: [{ messageId: 'native', outputTokens: 20 }] },
+      { id: 'user-only', role: 'assistant', parts: [] }
+    ];
+
+    const merged = mergeLocalMessageUsage(local, exported);
+    expect(merged[0]?.messageUsage).toBeUndefined();
+    expect(merged[1]?.messageUsage).toEqual([{
+      messageId: 'native', inputTokens: 10, cost: 0.1, outputTokens: 20
+    }]);
+    expect(merged[2]?.messageUsage).toBeUndefined();
+  });
+
+  it('deduplicates repeated ledger snapshots rather than adding their amounts', () => {
+    const local: TranscriptMessage[] = [
+      {
+        id: 'native', role: 'assistant', parts: [],
+        messageUsage: [{ messageId: 'native', inputTokens: 10, cost: 1 }]
+      },
+      {
+        id: 'native', role: 'assistant', parts: [],
+        messageUsage: [{ messageId: 'native', inputTokens: 15, cost: 0.5 }]
+      }
+    ];
+    const exported: TranscriptMessage[] = [{
+      id: 'native', role: 'assistant', parts: [],
+      messageUsage: [
+        { messageId: 'native', outputTokens: 20 },
+        { messageId: 'native', outputTokens: 0 }
+      ]
+    }];
+
+    const first = mergeLocalMessageUsage(local, exported);
+    expect(first[0]?.messageUsage).toEqual([{
+      messageId: 'native', inputTokens: 15, outputTokens: 0, cost: 0.5
+    }]);
+    expect(mergeLocalMessageUsage(local, first)).toEqual(first);
+  });
+
+  it('clones the output metadata without mutating either source', () => {
+    const local: TranscriptMessage[] = [{
+      id: 'native', role: 'assistant', parts: [],
+      messageUsage: [{ messageId: 'native', inputTokens: 10, cost: 0.1 }]
+    }];
+    const exported: TranscriptMessage[] = [{
+      id: 'native', role: 'assistant', parts: [{ type: 'text', text: 'complete' }],
+      contextUsage: { usedTokens: 20, model: 'provider/model' },
+      messageUsage: [{ messageId: 'native', outputTokens: 5 }]
+    }];
+
+    const merged = mergeLocalMessageUsage(local, exported);
+    expect(merged).not.toBe(exported);
+    expect(merged[0]).not.toBe(exported[0]);
+    expect(merged[0]?.parts).not.toBe(exported[0]?.parts);
+    expect(merged[0]?.contextUsage).not.toBe(exported[0]?.contextUsage);
+    const usage = merged[0]?.messageUsage?.[0];
+    if (!usage) {
+      throw new Error('expected merged usage');
+    }
+    usage.inputTokens = 99;
+    usage.outputTokens = 99;
+    expect(local[0]?.messageUsage).toEqual([{ messageId: 'native', inputTokens: 10, cost: 0.1 }]);
+    expect(exported[0]?.messageUsage).toEqual([{ messageId: 'native', outputTokens: 5 }]);
+  });
+
+  it('filters invalid amounts and leaves truly missing values unknown', () => {
+    const local: TranscriptMessage[] = [{
+      role: 'assistant', parts: [],
+      messageUsage: [{ messageId: 'native', inputTokens: 10, cacheReadTokens: -1, cost: Number.NaN }]
+    }];
+    const exported: TranscriptMessage[] = [{
+      id: 'native', role: 'assistant', parts: [],
+      messageUsage: [{ messageId: 'native', outputTokens: Number.POSITIVE_INFINITY }]
+    }];
+
+    expect(mergeLocalMessageUsage(local, exported)[0]?.messageUsage).toEqual([{
+      messageId: 'native', inputTokens: 10
+    }]);
   });
 });

@@ -23,7 +23,10 @@ const cliAgents: AgentSummary[] = [
 
 describe('composer agent menu', () => {
   it('renders a collapsible agent menu from the backend agent list', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/App.tsx'), 'utf8');
+    const source = [
+      readFileSync(join(root, 'webview-ui/src/App.tsx'), 'utf8'),
+      readFileSync(join(root, 'webview-ui/src/appPresentation.tsx'), 'utf8')
+    ].join('\n');
 
     expect(source).toContain('function AgentMenu');
     expect(source).toContain('agents: AgentSummary[]');

@@ -6,6 +6,7 @@ import type {
 	TranscriptPartText,
 	TranscriptPartTool,
 } from "./protocol";
+import { mergeMessageUsage } from "./messageUsage";
 
 const RUN_ERROR_PREFIX = "运行错误：";
 
@@ -42,6 +43,11 @@ export function applyRunEventToTranscript(
 	if (event.type === "context.usage") {
 		const previousUsage = findLatestContextUsage(messages, assistantIndex);
 		nextTarget.contextUsage = preserveContextUsage(previousUsage, event.usage);
+		return next;
+	}
+
+	if (event.type === "message.usage") {
+		nextTarget.messageUsage = mergeMessageUsage(target.messageUsage, [event.usage]);
 		return next;
 	}
 

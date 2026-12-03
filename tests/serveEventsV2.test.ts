@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { liveMessagesToTranscript } from '../src/bridge/parsers';
+import { normalizeSessionMessages } from '../src/bridge/opencodeV2Adapter';
+import { mergeMessageUsage } from '../src/shared/messageUsage';
+import type { RunStreamEvent } from '../src/shared/protocol';
 import {
   armServeStreamTurn,
   createServeStreamState,
@@ -171,6 +175,95 @@ describe('OpenCode V2 run events', () => {
         model: 'openai/gpt-5'
       }
     });
+    expect(posted).toContainEqual({
+      type: 'message.usage',
+      usage: {
+        messageId: 'msg_assistant_1',
+        model: 'openai/gpt-5',
+        inputTokens: 10,
+        outputTokens: 2,
+        reasoningTokens: 1,
+        cacheReadTokens: 3,
+        cacheWriteTokens: 0
+      }
+    });
+  });
+
+  it('keeps the same detailed evidence in native live events and history', () => {
+    const posted: unknown[] = [];
+    const { lifecycle } = createLifecycle(posted);
+    const state = createServeStreamState();
+    const details = {
+      model: { providerID: 'openai', id: 'gpt-5' },
+      cost: 0.034,
+      tokens: {
+        input: 10,
+        output: 2,
+        reasoning: 1,
+        cache: { read: 3, write: 0 }
+      }
+    };
+    dispatchV2ServeEvent(lifecycle, 'request-1', 'ses_1', envelope('session.step.ended', {
+      sessionID: 'ses_1',
+      assistantMessageID: 'msg_1',
+      ...details
+    }), state);
+    const history = liveMessagesToTranscript(normalizeSessionMessages([{
+      id: 'msg_1',
+      type: 'assistant',
+      ...details,
+      content: []
+    }], 'ses_1'));
+    const event = posted.find((item) => (item as RunStreamEvent).type === 'message.usage') as Extract<
+      RunStreamEvent, { type: 'message.usage' }
+    >;
+    expect(history[0]?.messageUsage).toEqual([event.usage]);
+    expect(event.usage.cost).toBe(0.034);
+  });
+
+  it('replaces retry evidence by assistant id and accepts explicit zero', () => {
+    const posted: unknown[] = [];
+    const { lifecycle } = createLifecycle(posted);
+    const state = createServeStreamState();
+    for (const [type, cost, output] of [
+      ['session.step.failed', 0.04, 12],
+      ['session.step.ended', 0, 0],
+      ['session.step.ended', 0, 0]
+    ] as const) {
+      dispatchV2ServeEvent(lifecycle, 'request-1', 'ses_1', envelope(type, {
+        sessionID: 'ses_1',
+        assistantMessageID: 'msg_1',
+        cost,
+        tokens: { output }
+      }), state);
+    }
+    const usages = posted
+      .filter((item): item is Extract<RunStreamEvent, { type: 'message.usage' }> =>
+        (item as RunStreamEvent).type === 'message.usage')
+      .map((event) => event.usage);
+    expect(mergeMessageUsage(undefined, usages)).toEqual([{
+      messageId: 'msg_1',
+      outputTokens: 0,
+      cost: 0
+    }]);
+    expect(posted.some((item) => (item as RunStreamEvent).type === 'context.usage')).toBe(false);
+  });
+
+  it('does not manufacture zero usage or adopt an event id when assistant id is missing', () => {
+    const posted: unknown[] = [];
+    const { lifecycle } = createLifecycle(posted);
+    const state = createServeStreamState();
+    for (const details of [
+      { assistantMessageID: 'msg_1', tokens: {} },
+      { assistantMessageID: 'msg_1', cost: -1, tokens: { input: -1, cache: { read: Number.NaN } } },
+      { id: 'event_1', cost: 1 }
+    ]) {
+      dispatchV2ServeEvent(lifecycle, 'request-1', 'ses_1', envelope('session.step.ended', {
+        sessionID: 'ses_1',
+        ...details
+      }), state);
+    }
+    expect(posted).toEqual([]);
   });
 
   it('surfaces V2 tool, permission, and question lifecycle updates', () => {

@@ -6,7 +6,12 @@ const root = process.cwd()
 
 describe('transcript streaming text styles', () => {
   it('模型输出流式态和最终态复用同一套 Markdown 正文容器', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8')
+    const source = [
+      readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8'),
+      readFileSync(join(root, 'webview-ui/src/components/TranscriptMessageRow.tsx'), 'utf8'),
+      readFileSync(join(root, 'webview-ui/src/components/transcript/TranscriptContent.tsx'), 'utf8'),
+      readFileSync(join(root, 'webview-ui/src/components/transcript/ActivityContent.tsx'), 'utf8')
+    ].join('\n')
 
     expect(source).not.toContain('stream-text')
     expect(source).toContain('<MarkdownTextBlock')

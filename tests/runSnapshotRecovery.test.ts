@@ -110,6 +110,37 @@ afterEach(() => {
 });
 
 describe('run snapshot recovery', () => {
+  it('recovers deduplicated message usage and isolates snapshot mutations', () => {
+    const provider = createProvider();
+    provider.currentRun = createRun();
+    const webview: FakeWebview = { postMessage: vi.fn(async () => true) };
+    provider.respondRunEvent(webview, 'run-1', {
+      type: 'message.usage',
+      usage: { messageId: 'msg-step-1', inputTokens: 100, cacheReadTokens: 20, cost: 0.001 }
+    });
+    provider.respondRunEvent(webview, 'run-1', {
+      type: 'message.usage',
+      usage: { messageId: 'msg-step-1', outputTokens: 30, cost: 0.002 }
+    });
+    const first = provider.getActiveRunSnapshot();
+    expect(first?.transcript[1]?.messageUsage).toEqual([{
+      messageId: 'msg-step-1', inputTokens: 100, cacheReadTokens: 20, outputTokens: 30, cost: 0.002
+    }]);
+    if (first?.transcript[1]?.messageUsage) first.transcript[1].messageUsage[0].cost = 999;
+    expect(provider.getActiveRunSnapshot()?.transcript[1]?.messageUsage?.[0]?.cost).toBe(0.002);
+
+    provider.respondRunEvent(webview, 'run-1', { type: 'done' });
+    const posted: unknown[] = [];
+    provider.clearCurrentRunForRequest('run-1');
+    provider.postRunSnapshot({ postMessage: async (message) => { posted.push(message); return true; } });
+    expect(posted[0]).toMatchObject({
+      payload: { terminalRun: { transcript: [expect.anything(), expect.objectContaining({
+        messageUsage: [expect.objectContaining({ messageId: 'msg-step-1', cost: 0.002 })]
+      })] } }
+    });
+    provider.dispose();
+  });
+
   it('在 Webview 不可投递时继续累积输出，重连后用 snapshot 完整恢复', () => {
     const provider = createProvider();
     provider.currentRun = createRun();

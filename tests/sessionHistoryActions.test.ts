@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('vscode', () => ({ workspace: {} }), { virtual: true });
 
 import { SidebarProvider } from '../src/webview/SidebarProvider';
+import { SessionHistory } from '../src/webview/sessionHistory';
 
 function createProvider() {
   return new SidebarProvider(
@@ -122,14 +123,9 @@ describe('session history message actions', () => {
   });
 
   it('使用所选最终回复的下一条消息作为 OpenCode Fork 排他边界', async () => {
-    const provider = createProvider() as unknown as {
-      getSessionExportData: (sessionId: string) => Promise<{
-        data: { messages: Array<{ info: unknown; parts: unknown[] }> };
-      }>;
-      computeForkBoundaryMessageId: (sessionId: string, messageId: string) => Promise<string | undefined>;
-    };
-    provider.getSessionExportData = vi.fn(async () => ({
-      data: {
+    const history = new SessionHistory({
+      loadExport: async () => JSON.stringify({
+        info: {},
         messages: [
           { info: { id: 'msg_user_1', role: 'user' }, parts: [{ type: 'text', text: 'first prompt' }] },
           {
@@ -150,26 +146,30 @@ describe('session history message actions', () => {
             parts: [{ type: 'text', text: 'second final response' }]
           }
         ]
-      }
-    }));
+      })
+    });
+    const cached = await history.getExportData('ses_parent');
 
-    await expect(provider.computeForkBoundaryMessageId('ses_parent', 'msg_tool_step')).rejects.toThrow(
+    expect(() => history.computeForkBoundaryMessageId(cached, 'msg_tool_step')).toThrow(
       'Only a completed assistant response can be forked.'
     );
-    await expect(provider.computeForkBoundaryMessageId('ses_parent', 'msg_unclassified')).rejects.toThrow(
+    expect(() => history.computeForkBoundaryMessageId(cached, 'msg_unclassified')).toThrow(
       'Only a completed assistant response can be forked.'
     );
-    await expect(provider.computeForkBoundaryMessageId('ses_parent', 'msg_final_1')).resolves.toBe('msg_user_2');
-    await expect(provider.computeForkBoundaryMessageId('ses_parent', 'msg_final_2')).resolves.toBeUndefined();
+    expect(history.computeForkBoundaryMessageId(cached, 'msg_final_1')).toBe('msg_user_2');
+    expect(history.computeForkBoundaryMessageId(cached, 'msg_final_2')).toBeUndefined();
   });
 
   it('用 Lucide 图标暴露消息操作，并让 Timeline 项可直接回退', () => {
-    const transcript = readFileSync(join(process.cwd(), 'webview-ui/src/components/Transcript.tsx'), 'utf8');
+    const transcript = [
+      readFileSync(join(process.cwd(), 'webview-ui/src/components/TranscriptMessageRow.tsx'), 'utf8'),
+      readFileSync(join(process.cwd(), 'webview-ui/src/components/TranscriptRunBlock.tsx'), 'utf8')
+    ].join('\n');
     const timeline = readFileSync(join(process.cwd(), 'webview-ui/src/components/dialog/TimelineDialog.tsx'), 'utf8');
     const app = readFileSync(join(process.cwd(), 'webview-ui/src/App.tsx'), 'utf8');
     const styles = readFileSync(join(process.cwd(), 'webview-ui/src/styles.css'), 'utf8');
 
-    expect(transcript).toContain("import { Check, ChevronRight, Copy, GitFork, LoaderCircle, Undo2 } from 'lucide-react'");
+    expect(transcript).toContain("from 'lucide-react'");
     expect(transcript).toContain('className={`msg-stack msg-stack--${message.role}`}');
     expect(transcript).toContain('className={`msg__actions msg__actions--${message.role}`}');
     expect(transcript).toContain("title={t('Undo to this message')}");
@@ -192,6 +192,7 @@ describe('session history message actions', () => {
     expect(transcript).toContain('<Undo2 size={12}');
     expect(transcript).toContain('<Copy size={12}');
     expect(transcript).toContain('<GitFork size={12}');
+    expect(transcript).toContain('<FileDown size={12}');
     expect(styles).toContain('.msg-stack--user');
     expect(styles).toContain('.msg__actions--assistant');
     expect(styles).toContain('.msg__actions--user');

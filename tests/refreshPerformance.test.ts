@@ -4,6 +4,7 @@ import { describe, expect, it, vi, afterEach } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   sessionListJson: vi.fn(),
+  exportSessionToJsonText: vi.fn(),
   modelsList: vi.fn(),
   modelsVerbose: vi.fn()
 }));
@@ -13,7 +14,7 @@ vi.mock('vscode', () => ({ workspace: {} }), { virtual: true });
 vi.mock('../src/bridge/opencodeCli', () => ({
   agentList: vi.fn(),
   authList: vi.fn(),
-  exportSessionToJsonText: vi.fn(),
+  exportSessionToJsonText: mocks.exportSessionToJsonText,
   modelsList: mocks.modelsList,
   modelsVerbose: mocks.modelsVerbose,
   OpencodeCliError: class OpencodeCliError extends Error {
@@ -37,6 +38,7 @@ vi.mock('../src/bridge/opencodeEnv', () => ({
 }));
 
 import { SidebarProvider } from '../src/webview/SidebarProvider';
+import { SessionSearch } from '../src/webview/sessionSearch';
 
 function createProvider() {
   return new SidebarProvider(
@@ -73,6 +75,7 @@ function session(id: string, title: string, updated: string, directory = '/works
 
 afterEach(() => {
   mocks.sessionListJson.mockReset();
+  mocks.exportSessionToJsonText.mockReset();
   mocks.modelsList.mockReset();
   mocks.modelsVerbose.mockReset();
 });
@@ -121,78 +124,103 @@ describe('refresh performance guards', () => {
     await expect(result).resolves.toHaveLength(2);
   });
 
+  it('历史导出优先使用工作区作用域，并只在 session 不存在时回退全局', async () => {
+    mocks.exportSessionToJsonText
+      .mockRejectedValueOnce(new Error('Session not found'))
+      .mockResolvedValueOnce('{"messages":[]}');
+    const provider = createProvider() as unknown as {
+      getDefaultCwd: () => string | undefined;
+      isV2Runtime: () => Promise<boolean>;
+      exportSessionWithFallback: (sessionId: string) => Promise<string>;
+    };
+    provider.getDefaultCwd = () => '/workspace';
+    provider.isV2Runtime = async () => false;
+
+    await expect(provider.exportSessionWithFallback('session-1')).resolves.toBe('{"messages":[]}');
+
+    expect(mocks.exportSessionToJsonText).toHaveBeenNthCalledWith(1, 'session-1', {
+      cwd: '/workspace',
+      timeoutMs: 120_000
+    });
+    expect(mocks.exportSessionToJsonText).toHaveBeenNthCalledWith(2, 'session-1', {
+      timeoutMs: 120_000
+    });
+  });
+
+  it('V2 历史导出继续读取 serve export 端点', async () => {
+    const provider = createProvider() as unknown as {
+      isV2Runtime: () => Promise<boolean>;
+      requestServeJson: (pathname: string) => Promise<unknown>;
+      exportSessionWithFallback: (sessionId: string) => Promise<string>;
+    };
+    provider.isV2Runtime = async () => true;
+    provider.requestServeJson = vi.fn(async () => ({ messages: [] }));
+
+    await expect(provider.exportSessionWithFallback('session / one')).resolves.toBe('{"messages":[]}');
+
+    expect(provider.requestServeJson).toHaveBeenCalledWith('/session/session%20%2F%20one/export');
+    expect(mocks.exportSessionToJsonText).not.toHaveBeenCalled();
+  });
+
   it('历史搜索最多并发读取六个会话，并在取消后停止调度剩余会话', async () => {
     const gate = createDeferred<void>();
     let active = 0;
     let maxActive = 0;
-    const searchSessionMessages = vi.fn(async (item: ReturnType<typeof session>) => {
+    const loadMessages = vi.fn(async () => {
       active += 1;
       maxActive = Math.max(maxActive, active);
       await gate.promise;
       active -= 1;
       return [{
-        sessionId: item.id,
-        title: item.title,
-        updated: item.updated,
-        messageIndex: 0,
-        role: 'assistant' as const,
-        occurrence: 0,
-        snippet: 'needle'
+        info: { id: 'assistant-1', role: 'assistant' },
+        parts: [{ type: 'text', text: 'needle' }]
       }];
     });
-    const provider = createProvider() as unknown as {
-      searchSessionMessages: typeof searchSessionMessages;
-      loadSessionSearchHits: (
-        sessions: ReturnType<typeof session>[],
-        query: string,
-        signal: AbortSignal
-      ) => Promise<Array<{ sessionId: string }>>;
-    };
-    provider.searchSessionMessages = searchSessionMessages;
+    const search = new SessionSearch({
+      loadMessages,
+      loadRevert: async () => undefined,
+      warn: vi.fn()
+    });
     const controller = new AbortController();
     const sessions = Array.from({ length: 10 }, (_, index) => (
       session(`session-${String(index)}`, `Session ${String(index)}`, `2026-08-24T12:${String(index).padStart(2, '0')}:00.000Z`)
     ));
 
-    const result = provider.loadSessionSearchHits(sessions, 'needle', controller.signal);
-    await vi.waitFor(() => expect(searchSessionMessages).toHaveBeenCalledTimes(6));
+    const result = search.search(sessions, 'needle', controller.signal);
+    await vi.waitFor(() => expect(loadMessages).toHaveBeenCalledTimes(6));
     expect(maxActive).toBe(6);
 
     controller.abort();
     gate.resolve();
     await expect(result).resolves.toEqual([]);
-    expect(searchSessionMessages).toHaveBeenCalledTimes(6);
+    expect(loadMessages).toHaveBeenCalledTimes(6);
   });
 
-  it('历史搜索直接复用 serve 消息接口，并按 session 更新时间缓存正文', async () => {
-    const provider = createProvider() as unknown as {
-      requestServeJson: (pathname: string, init?: { signal?: AbortSignal }) => Promise<unknown>;
-      getSessionSearchMessages: (
-        item: ReturnType<typeof session>,
-        signal: AbortSignal
-      ) => Promise<{ transcript: Array<{ role: string; parts: unknown[] }> }>;
-    };
-    provider.requestServeJson = vi.fn(async (pathname: string) => {
-      expect(pathname).toMatch(/\/message$/);
-      return [{
+  it('历史搜索按 session 更新时间复用消息并重新读取正文', async () => {
+    const loadMessages = vi.fn(async () => [{
         info: { id: 'assistant-1', role: 'assistant' },
         parts: [{ type: 'text', text: 'needle in the response' }]
-      }];
+      }]);
+    const search = new SessionSearch({
+      loadMessages,
+      loadRevert: async () => undefined,
+      warn: vi.fn()
     });
     const firstSession = session('session-1', 'Session 1', '2026-08-24T12:00:00.000Z');
 
-    const first = await provider.getSessionSearchMessages(firstSession, new AbortController().signal);
-    const second = await provider.getSessionSearchMessages(firstSession, new AbortController().signal);
+    const first = await search.search([firstSession], 'needle', new AbortController().signal);
+    const second = await search.search([firstSession], 'needle', new AbortController().signal);
 
-    expect(first.transcript[0]?.parts[0]).toMatchObject({ type: 'text', text: 'needle in the response' });
-    expect(second).toBe(first);
-    expect(provider.requestServeJson).toHaveBeenCalledTimes(1);
+    expect(first).toEqual(second);
+    expect(first[0]).toMatchObject({ sessionId: 'session-1', snippet: 'needle in the response' });
+    expect(loadMessages).toHaveBeenCalledTimes(1);
 
-    await provider.getSessionSearchMessages(
-      { ...firstSession, updated: '2026-08-24T12:01:00.000Z' },
+    await search.search(
+      [{ ...firstSession, updated: '2026-08-24T12:01:00.000Z' }],
+      'needle',
       new AbortController().signal
     );
-    expect(provider.requestServeJson).toHaveBeenCalledTimes(2);
+    expect(loadMessages).toHaveBeenCalledTimes(2);
   });
 
   it('并发模型强制刷新复用同一个 opencode models --verbose 请求并透传 variants', async () => {

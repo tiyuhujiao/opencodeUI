@@ -1,8 +1,19 @@
 import * as vscode from "vscode";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
+import { PlanWorkflow, type VerifiedPlanSource, type PlanEditorBuffer } from "../planWorkflow";
+import {
+	formatApprovedPlanPrompt,
+	getPlanText,
+	isCompletedPlanSource,
+	isPlanRunRecord,
+	type PlanExecutionContext,
+	type PlanExecutionOptions,
+	type PlanPreparation,
+	type PlanRunRecord,
+	type PlanSummary,
+} from "../shared/plans";
 import {
 	agentList,
 	authList,
@@ -34,8 +45,6 @@ import {
 } from "../bridge/opencodeCompatibility";
 import { logError, logInfo, logWarn } from "../diagnostics";
 import {
-	coerceFirstJsonObject,
-	exportToTranscript,
 	liveMessagesToTranscript,
 	buildProviderSummaries,
 	extractConfiguredModelMetadata,
@@ -43,7 +52,6 @@ import {
 	extractModelDefinitionMetadata,
 	parseAuthList,
 	parseAgentList,
-	parseExportJson,
 	parseModelsList,
 	parseModelsVerbose,
 	parseSessionListJson,
@@ -59,16 +67,12 @@ import {
 	type ExtensionResponseMessage,
 	type AgentSummary,
 	type HostKind,
-	type ComposerCommandSummary,
 	type ComposerMcpServerSummary,
 	type ComposerSkillSummary,
 	type WorkspaceResourceSummary,
 	type ModelSummary,
 	type OpencodeCompatibility,
-	type SessionSearchHit,
-	type ProviderSettingsDraft,
-	type ProviderAuthAuthorization,
-	type ProviderSettingsScope,
+	type ProviderSettingsDraft,	type ProviderSettingsScope,
 	type ProviderSettingsSnapshot,
 	type RunPromptPayload,
 	type RunStreamEvent,
@@ -76,14 +80,26 @@ import {
 	type ActiveRunSnapshot,
 	type TerminalRunSnapshot,
 } from "../shared/protocol";
-import {
-	createSearchSnippetParts,
-	findTranscriptMatches,
-	getSearchableMessageText,
-} from "../shared/search";
 import { applyRunEventToTranscript } from "../shared/runTranscript";
 import { mapAgentSummaries } from "../shared/agentSummary";
 import type { V2FormAnswer } from "../shared/opencodeV2Form";
+import type { EditorTaskDraft } from "../shared/editorContext";
+import type {
+	ResourceAgentMode,
+	ResourceConfigurationKind,
+	ResourceConfigurationSnapshot,
+	ResourceConfigurationSource,
+	ResourceDefinitionKind,
+} from "../shared/resourceConfiguration";
+import {
+	assertResourceConfigurationSource,
+	createResourceDefinition,
+	listResourceConfiguration,
+	resolveResourceConfigurationSource,
+	validateResourceConfiguration,
+	type NativeResourceConfigSource,
+	type ResourceConfigurationOptions,
+} from "../resourceConfiguration";
 import {
 	BLOCKER_POLL_INTERVAL_MS,
 	armServeStreamTurn,
@@ -103,6 +119,9 @@ import {
 	type RunLifecycleAdapter,
 	type ServeStreamState,
 } from "./runLifecycle";
+import { resolveNewSessionTitle } from "./sessionTitle";
+import { SessionHistory } from "./sessionHistory";
+import { SessionSearch } from "./sessionSearch";
 import {
 	MAX_PROMPT_QUEUE_ITEMS,
 	adoptQueuedCommandMessage,
@@ -121,48 +140,73 @@ import {
 	formatSessionMarkdown,
 	resolveSessionExportPath,
 } from "../sessionMarkdown";
-import {
-	deleteProviderConfigDraft,
-	ensureProviderConfigFile,
-	providerConfigToDrafts,
-	readProviderConfigDocument,
-	saveProviderConfigDraft,
-	shouldDeleteStoredProviderCredential,
+import {	shouldDeleteStoredProviderCredential,
 	type ProviderSettingsPathOptions,
 } from "../providerSettings";
-import { fetchProviderUpstreamModels } from "../providerUpstreamModels";
-import {
-	mergeConfiguredCatalogEntries,
-	normalizeProviderCatalog,
-	resolveStoredCredentialProviderIds,
-	resolveStoredCredentialTypes,
-	type NormalizedProviderCatalog,
+import {	normalizeProviderCatalog,	type NormalizedProviderCatalog,
 } from "../providerCatalog";
+import {
+	ProviderSettingsController,
+	type ProviderOAuthFlow,
+} from "./ProviderSettingsController";
 
-const SESSION_EXPORT_CACHE_TTL_MS = 8_000;
-const EMPTY_SESSION_EXPORT_CACHE_TTL_MS = 750;
-const SESSION_SEARCH_CONCURRENCY = 6;
+import {
+  applyRevertToExportMessages,
+  buildPromptParts,
+  buildWorkspaceSearchGlobs,
+  createInactiveInlineDiffController,
+  decodeTempfileImage,
+  detectImageMimeType,
+  hasModelThinkingCapability,
+  isBareWorkspaceFilename,
+  escapeGlobSegment,
+  isCompatibleImageMime,
+  isRecord,
+  isSessionNotFoundError,
+  normalizeComposerCommands,
+  normalizeComposerMcpServers,
+  normalizeComposerSkills,
+  parseSessionMessageRecords,
+  planPathKey,
+  readCachedModelEntries,
+  readSessionListItem,
+  resolveOpencodeConfigPath,
+  sanitizeTempfileName,
+  scoreWorkspaceResource,
+  splitModel,
+  uniqueProviderIds,
+  uniqueWorkspaceResources,
+  type CachedModelEntry,
+  type CachedModelsPayload,
+  type SessionInfoResponse
+} from './sidebarHelpers'
+export {
+  buildPromptParts,
+  buildWorkspaceSearchGlobs,
+  detectImageMimeType,
+  normalizePromptFilePath
+} from './sidebarHelpers'
+export { summarizeSessionTitle } from "./sessionTitle";
+
 const SESSION_LIST_CACHE_TTL_MS = 15_000;
 const MODELS_CACHE_TTL_MS = 15 * 60_000;
 const PROVIDER_SETTINGS_CATALOG_TTL_MS = 5 * 60_000;
 const OPENCODE_COMPATIBILITY_CACHE_TTL_MS = 15 * 60_000;
 const OPENCODE_COMPATIBILITY_FAILURE_TTL_MS = 2 * 60_000;
 const HIDDEN_WEBVIEW_RETENTION_MS = 2 * 60_000;
-const TEMPFILE_MAX_BYTES = 10 * 1024 * 1024;
-const TEMPFILE_MAX_BASE64_CHARS = Math.ceil(TEMPFILE_MAX_BYTES / 3) * 4 + 4;
 const TEMPFILE_TTL_MS = 30 * 60_000;
 const MCP_TRANSITION_POLL_DELAYS_MS = [0, 250, 500, 750, 1_000, 1_500, 2_000, 2_500, 3_000] as const;
 const STREAM_CONNECTION_TIMEOUT_MS = 10_000;
+const PLAN_RUNS_WORKSPACE_KEY = "opencodeUI.planRuns";
 
-type ProviderOAuthFlow = {
-	flowId: string;
-	providerId: string;
-	method: number;
-	webview: vscode.Webview;
+type RunAdmissionOptions = {
+	preparation: PlanPreparation;
+	verify: () => Promise<void>;
+};
+
+type RunStartReservation = {
+	requestId: string;
 	controller: AbortController;
-	cwd: string;
-	endpoint?: OpencodeServeEndpoint;
-	authorization?: ProviderAuthAuthorization;
 };
 
 class EmittedRunError extends Error {
@@ -212,16 +256,10 @@ export class SidebarProvider
 		initialPromptSubmitted: boolean;
 		messageBaselineIds?: Set<string>;
 		streamState?: ServeStreamState;
+		planExecution?: PlanExecutionContext;
 	};
-	private readonly sessionExportCache = new Map<string, CachedSessionExport>();
-	private readonly sessionExportInFlight = new Map<
-		string,
-		Promise<CachedSessionExport>
-	>();
-	private readonly sessionSearchMessageCache = new Map<
-		string,
-		CachedSessionSearchMessages
-	>();
+	private readonly sessionHistory: SessionHistory;
+	private readonly sessionSearch: SessionSearch;
 	private sessionListCache?: {
 		cwd?: string;
 		loadedAt: number;
@@ -238,6 +276,8 @@ export class SidebarProvider
 		catalog: NormalizedProviderCatalog;
 	};
 	private providerSettingsCatalogInFlight?: Promise<NormalizedProviderCatalog>;
+	private readonly providerSettingsController: ProviderSettingsController;
+	public readonly providerSettingsSources: ProviderSettingsController["sources"];
 	private opencodeCompatibilityCache?: {
 		binary: string;
 		value: OpencodeCompatibility;
@@ -251,8 +291,26 @@ export class SidebarProvider
 	private readonly inlineDiff: InlineDiffController;
 	private readonly inlineDiffStateSubscription: vscode.Disposable;
 	private readonly serveClient: OpencodeServeClient;
-	private readonly providerOAuthFlows = new Map<string, ProviderOAuthFlow>();
+	public readonly providerOAuthFlows: ProviderSettingsController["oauthFlows"];
 	private disposed = false;
+	private readonly editorDrafts = new Map<string, EditorTaskDraft>();
+	private editorDraftWebview?: vscode.Webview;
+	private readonly resourceConfigurationSnapshots = new Map<
+		ResourceConfigurationKind,
+		ResourceConfigurationSnapshot
+	>();
+	private readonly resourceConfigurationListGenerations = new Map<
+		ResourceConfigurationKind,
+		number
+	>();
+	private resourceConfigurationMutationPending = false;
+	private planMutationPending = false;
+	private runStartReservation?: RunStartReservation;
+	private readonly planWorkflow: PlanWorkflow;
+	private readonly planEditorLifetimes = new Map<string, symbol>();
+	private planEditorTabSubscription?: vscode.Disposable;
+	private readonly planRunRecords = new Map<string, PlanRunRecord>();
+	private planRunPersistence: Promise<void> = Promise.resolve();
 
 	public constructor(
 		private readonly extensionUri: vscode.Uri,
@@ -265,19 +323,76 @@ export class SidebarProvider
 			ensureRuntime: (cwd) => ensureServeRunning(cwd),
 			getDefaultCwd: () => this.getDefaultCwd(),
 		});
+		this.providerSettingsController = new ProviderSettingsController({
+			getDefaultCwd: () => this.getDefaultCwd(),
+			isDisposed: () => this.disposed,
+			isV2Runtime: (cwd) => this.isV2Runtime(cwd),
+			getRuntime: (cwd) => this.serveClient.getRuntime(cwd),
+			requestServeJson: <T>(pathname: string, options?: OpencodeServeRequestOptions) =>
+				this.requestServeJson<T>(pathname, options),
+			requestServeNoContent: (pathname, options) =>
+				this.requestServeNoContent(pathname, options),
+			getProviderSettingsCatalog: (forceRefresh) =>
+				this.getProviderSettingsCatalog(forceRefresh),
+			loadStoredProviderCredentials: () => this.loadStoredProviderCredentials(),
+			getModelsPayload: (providerId, forceRefresh) =>
+				this.getModelsPayload(providerId, forceRefresh),
+			getAllModelsPayload: (forceRefresh) =>
+				this.getAllModelsPayload(forceRefresh),
+			syncProviderCredential: (draft) => this.syncProviderCredential(draft),
+			invalidateProviderCaches: () => this.invalidateProviderCaches(),
+			reloadServeConfiguration: () => this.reloadServeConfiguration(),
+			respond: (webview, message) => this.respond(webview, message),
+			respondError: (webview, requestId, error, fallback) =>
+				this.respondError(webview, requestId, error, fallback),
+		});
+		this.providerSettingsSources = this.providerSettingsController.sources;
+		this.providerOAuthFlows = this.providerSettingsController.oauthFlows;
+		this.sessionHistory = new SessionHistory({
+			loadExport: (sessionId) => this.exportSessionWithFallback(sessionId),
+		});
+		this.sessionSearch = new SessionSearch({
+			loadMessages: (sessionId, signal) =>
+				this.getSessionMessagesForRead(sessionId, signal),
+			loadRevert: async (sessionId, signal) =>
+				(await this.getSessionInfoForRead(sessionId, signal)).revert ?? undefined,
+			warn: logWarn,
+		});
 		this.inlineDiff = inlineDiff ?? createInactiveInlineDiffController();
 		this.inlineDiffStateSubscription = this.inlineDiff.onDidChange((snapshot) =>
 			this.postInlineDiffState(snapshot),
 		);
+		this.planWorkflow = new PlanWorkflow({
+			workspaceFolder: () => this.getPlanWorkspaceFolder(),
+			canCreate: () => !this.disposed && this.isSupportedHost() && vscode.workspace.isTrusted === true,
+			readSource: (sessionId, messageId) => this.readVerifiedPlanSource(sessionId, messageId),
+			readBuffer: (filePath) => this.readPlanEditorBuffer(filePath),
+			validateOptions: (options, plan) => this.validatePlanExecutionOptions(options, plan),
+		});
+		const stored = this.workspaceState.get<Record<string, unknown>>(PLAN_RUNS_WORKSPACE_KEY);
+		if (stored && typeof stored === "object") {
+			for (const [id, record] of Object.entries(stored).slice(-200)) {
+				if (isPlanRunRecord(record)) this.planRunRecords.set(id, { ...record });
+			}
+		}
 	}
 
 	public dispose(): void {
 		this.disposed = true;
-		for (const flow of this.providerOAuthFlows.values()) flow.controller.abort();
-		this.providerOAuthFlows.clear();
+		this.editorDrafts.clear();
+		this.editorDraftWebview = undefined;
+		this.resourceConfigurationSnapshots.clear();
+		this.resourceConfigurationListGenerations.clear();
+		this.planWorkflow.dispose();
+		this.planEditorTabSubscription?.dispose();
+		this.planEditorLifetimes.clear();
+		this.runStartReservation?.controller.abort();
+		this.runStartReservation = undefined;
+		this.providerSettingsController.dispose();
 		this.serveClient.dispose();
 		this.activeSessionSearchController?.abort();
 		this.activeSessionSearchController = undefined;
+		this.sessionSearch.clear();
 		this.cancelHiddenViewExpiry();
 		this.expiredHiddenView = undefined;
 		this.inlineDiffStateSubscription.dispose();
@@ -383,6 +498,7 @@ export class SidebarProvider
 
 	public resolveWebviewView(webviewView: vscode.WebviewView): void {
 		this.cancelHiddenViewExpiry();
+		this.editorDraftWebview = undefined;
 		this.view = webviewView;
 		this.runEventWebview = undefined;
 		this.expiredHiddenView = undefined;
@@ -414,6 +530,7 @@ export class SidebarProvider
 			if (this.expiredHiddenView === webviewView) {
 				this.expiredHiddenView = undefined;
 				this.runEventWebview = undefined;
+				this.editorDraftWebview = undefined;
 				webviewView.webview.html = this.getHtml(webviewView.webview);
 				return;
 			}
@@ -423,6 +540,7 @@ export class SidebarProvider
 		});
 
 		webviewView.onDidDispose(() => {
+			if (this.editorDraftWebview === webviewView.webview) this.editorDraftWebview = undefined;
 			visibilityDisposable?.dispose();
 			if (this.view === webviewView) {
 				this.cancelHiddenViewExpiry();
@@ -437,8 +555,28 @@ export class SidebarProvider
 		webviewView.webview.html = this.getHtml(webviewView.webview);
 	}
 
+	public async composeEditorTask(draft: EditorTaskDraft): Promise<void> {
+		if (this.disposed) return;
+		if (this.editorDrafts.size >= 10) {
+			throw new Error("OpenCode UI has too many pending drafts. / 待接收草稿过多，请先打开侧栏。");
+		}
+		this.editorDrafts.set(`editor-draft-${this.getNonce()}`, draft);
+		await vscode.commands.executeCommand("workbench.view.extension.opencodeUI");
+		this.view?.show?.(false);
+		if (this.editorDraftWebview && this.editorDraftWebview === this.view?.webview) {
+			this.postEditorDrafts(this.editorDraftWebview);
+		}
+	}
+
+	private postEditorDrafts(webview: vscode.Webview): void {
+		for (const [requestId, payload] of this.editorDrafts) {
+			this.respond(webview, { type: "composer.draft", requestId, ok: true, payload });
+		}
+	}
+
 	public refresh(): void {
 		if (this.view) {
+			this.editorDraftWebview = undefined;
 			this.cancelHiddenViewExpiry();
 			this.expiredHiddenView = undefined;
 			this.runEventWebview = undefined;
@@ -458,6 +596,7 @@ export class SidebarProvider
 			}
 
 			this.expiredHiddenView = webviewView;
+			this.editorDraftWebview = undefined;
 			if (this.runEventWebview === webviewView.webview) {
 				this.runEventWebview = undefined;
 			}
@@ -480,8 +619,8 @@ export class SidebarProvider
 	private clearHiddenViewCaches(): void {
 		this.activeSessionSearchController?.abort();
 		this.activeSessionSearchController = undefined;
-		this.sessionExportCache.clear();
-		this.sessionSearchMessageCache.clear();
+		this.sessionHistory.clear();
+		this.sessionSearch.clear();
 		this.sessionListCache = undefined;
 		this.modelsCache.clear();
 		this.providerSettingsCatalogCache = undefined;
@@ -542,6 +681,9 @@ export class SidebarProvider
 			}
 
 			switch (message.type) {
+				case "composer.draft.ack":
+					if (webview === this.view?.webview) this.editorDrafts.delete(message.requestId);
+					return;
 				case "webview.ready": {
 					void this.handleWebviewReadyRequest(
 						webview,
@@ -716,6 +858,7 @@ export class SidebarProvider
 						message.requestId,
 						message.payload.scope,
 						message.payload.forceRefresh === true,
+						message.payload.sourceId,
 					);
 					return;
 				case "provider.settings.models":
@@ -733,6 +876,7 @@ export class SidebarProvider
 						message.payload.scope,
 						message.payload.draft,
 						message.payload.endpoint,
+						message.payload.sourceId,
 					);
 					return;
 				case "provider.settings.save":
@@ -742,6 +886,7 @@ export class SidebarProvider
 						message.payload.scope,
 						message.payload.revision,
 						message.payload.draft,
+						message.payload.sourceId,
 					);
 					return;
 				case "provider.settings.delete":
@@ -751,6 +896,7 @@ export class SidebarProvider
 						message.payload.scope,
 						message.payload.revision,
 						message.payload.providerId,
+						message.payload.sourceId,
 					);
 					return;
 				case "provider.settings.openConfig":
@@ -758,6 +904,7 @@ export class SidebarProvider
 						webview,
 						message.requestId,
 						message.payload.scope,
+						message.payload.sourceId,
 					);
 					return;
 				case "provider.auth.api":
@@ -821,6 +968,59 @@ export class SidebarProvider
 					void this.handleComposerResourcesListRequest(
 						webview,
 						message.requestId,
+					);
+					return;
+				case "plans.list":
+					void this.handlePlansListRequest(webview, message.requestId);
+					return;
+				case "plans.source":
+					void this.handlePlansSourceRequest(webview, message.requestId, message.payload.sessionId, message.payload.messageId);
+					return;
+				case "plans.create":
+					void this.handlePlansCreateRequest(webview, message.requestId, message.payload.sourceId, message.payload.title);
+					return;
+				case "plans.open":
+					void this.handlePlansOpenRequest(webview, message.requestId, message.payload.id);
+					return;
+				case "plans.prepare":
+					void this.handlePlansPrepareRequest(webview, message.requestId, message.payload.id, message.payload.options);
+					return;
+				case "plans.execute":
+					void this.handlePlansExecuteRequest(webview, message.requestId, message.payload.preparationId);
+					return;
+				case "resources.config.list":
+					void this.handleResourceConfigurationListRequest(
+						webview,
+						message.requestId,
+						message.payload.kind,
+					);
+					return;
+				case "resources.config.open":
+					void this.handleResourceConfigurationOpenRequest(
+						webview,
+						message.requestId,
+						message.payload.kind,
+						message.payload.sourceId,
+						message.payload.line,
+						message.payload.column,
+					);
+					return;
+				case "resources.config.create":
+					void this.handleResourceConfigurationCreateRequest(
+						webview,
+						message.requestId,
+						message.payload.kind,
+						message.payload.scope,
+						message.payload.name,
+						message.payload.mode,
+					);
+					return;
+				case "resources.config.validate":
+					void this.handleResourceConfigurationValidateRequest(
+						webview,
+						message.requestId,
+						message.payload.kind,
+						message.payload.sourceId,
 					);
 					return;
 				case "mcp.setEnabled":
@@ -895,6 +1095,10 @@ export class SidebarProvider
 		requestId: string,
 		selectedSessionId?: string,
 	): Promise<void> {
+		if (this.view?.webview === webview) {
+			this.editorDraftWebview = webview;
+			this.postEditorDrafts(webview);
+		}
 		const lastSelectedModel = this.workspaceState.get<string>(
 			SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_MODEL,
 		);
@@ -983,8 +1187,14 @@ export class SidebarProvider
 				...(message.contextUsage
 					? { contextUsage: { ...message.contextUsage } }
 					: {}),
+				...(message.messageUsage
+					? { messageUsage: message.messageUsage.map((usage) => ({ ...usage })) }
+					: {}),
 			})),
 			assistantIndex: run.recoveryAssistantIndex,
+			...(run.planExecution ? { planExecution: {
+				...run.planExecution, options: { ...run.planExecution.options },
+			} } : {}),
 			...(run.pendingPermission
 				? {
 						pendingPermission: {
@@ -1012,11 +1222,17 @@ export class SidebarProvider
 	): TerminalRunSnapshot {
 		return {
 			...snapshot,
+			...(snapshot.planExecution ? { planExecution: {
+				...snapshot.planExecution, options: { ...snapshot.planExecution.options },
+			} } : {}),
 			transcript: snapshot.transcript.map((message) => ({
 				...message,
 				parts: message.parts.map((part) => ({ ...part })),
 				...(message.contextUsage
 					? { contextUsage: { ...message.contextUsage } }
+					: {}),
+				...(message.messageUsage
+					? { messageUsage: message.messageUsage.map((usage) => ({ ...usage })) }
 					: {}),
 			})),
 		};
@@ -1069,12 +1285,8 @@ export class SidebarProvider
 			const sessions = await this.getSessionListForCurrentScopes();
 			const sortedSessions = sortSessionsByUpdatedDesc(sessions);
 			const listedSessionIds = new Set(sortedSessions.map((session) => session.id));
-			for (const sessionId of this.sessionSearchMessageCache.keys()) {
-				if (!listedSessionIds.has(sessionId)) {
-					this.sessionSearchMessageCache.delete(sessionId);
-				}
-			}
-			const hits = await this.loadSessionSearchHits(
+			this.sessionSearch.retainSessions(listedSessionIds);
+			const hits = await this.sessionSearch.search(
 				sortedSessions,
 				normalizedQuery,
 				signal,
@@ -1098,101 +1310,6 @@ export class SidebarProvider
 			if (this.activeSessionSearchController === controller) {
 				this.activeSessionSearchController = undefined;
 			}
-		}
-	}
-
-	private async loadSessionSearchHits(
-		sessions: readonly SessionListItem[],
-		query: string,
-		signal: AbortSignal,
-	): Promise<SessionSearchHit[]> {
-		const results: Array<SessionSearchHit[] | undefined> = new Array(sessions.length);
-		let nextIndex = 0;
-		const worker = async (): Promise<void> => {
-			while (!signal.aborted) {
-				const index = nextIndex++;
-				const session = sessions[index];
-				if (!session) {
-					return;
-				}
-				results[index] = await this.searchSessionMessages(session, query, signal);
-			}
-		};
-
-		await Promise.all(
-			Array.from(
-				{ length: Math.min(SESSION_SEARCH_CONCURRENCY, sessions.length) },
-				() => worker(),
-			),
-		);
-		return signal.aborted
-			? []
-			: results.flatMap((result) => result ?? []).slice(0, 5000);
-	}
-
-	private async searchSessionMessages(
-		session: SessionListItem,
-		query: string,
-		signal: AbortSignal,
-	): Promise<SessionSearchHit[]> {
-		if (signal.aborted) {
-			return [];
-		}
-
-		try {
-			const cachedMessages = await this.getSessionSearchMessages(session, signal);
-			let messages = cachedMessages.transcript;
-			let matches = findTranscriptMatches(messages, query, {}, 5000);
-			if (matches.length === 0) {
-				return [];
-			}
-
-			// Reverted sessions need their visibility boundary applied, but fetching
-			// session info only for probable hits avoids one request per session.
-			try {
-				const sessionInfo = await this.getSessionInfoForRead(session.id, signal);
-				if (sessionInfo.revert?.messageID) {
-					messages = exportToTranscript({
-						info: undefined,
-						messages: applyRevertToExportMessages(
-							cachedMessages.records,
-							sessionInfo.revert,
-						),
-					});
-					matches = findTranscriptMatches(messages, query, {}, 5000);
-				}
-			} catch (error) {
-				if (signal.aborted) {
-					throw error;
-				}
-				logWarn(`Using unreverted session search messages ${session.id}: ${error instanceof Error ? error.message : String(error)}`);
-			}
-
-			return matches.flatMap((match) => {
-				const message = messages[match.messageIndex];
-				if (!message) {
-					return [];
-				}
-				const text = getSearchableMessageText(message);
-				const snippet = createSearchSnippetParts(text, match.start, match.end);
-				return [{
-					sessionId: session.id,
-					title: session.title,
-					updated: session.updated,
-					messageIndex: match.messageIndex,
-					...(match.messageId ? { messageId: match.messageId } : {}),
-					role: match.role,
-					occurrence: match.messageOccurrence,
-					snippet: snippet.text,
-					snippetMatch: { start: snippet.matchStart, end: snippet.matchEnd },
-				}];
-			});
-		} catch (error) {
-			if (signal.aborted) {
-				throw error;
-			}
-			logWarn(`Skipping session search messages ${session.id}: ${error instanceof Error ? error.message : String(error)}`);
-			return [];
 		}
 	}
 
@@ -1261,10 +1378,10 @@ export class SidebarProvider
 	): Promise<void> {
 		try {
 			const [cachedExport, sessionInfo] = await Promise.all([
-				this.getSessionExportData(sessionId),
+				this.sessionHistory.getExportData(sessionId),
 				this.getSessionInfoForRead(sessionId),
 			]);
-			const messages = this.getTranscriptFromSessionExport(
+			const messages = this.sessionHistory.getTranscript(
 				cachedExport,
 				sessionInfo,
 			);
@@ -1299,7 +1416,7 @@ export class SidebarProvider
 	): Promise<void> {
 		try {
 			const [cachedExport, sessionInfo, providerCatalog] = await Promise.all([
-				this.getSessionExportData(payload.sessionId),
+				this.sessionHistory.getExportData(payload.sessionId),
 				this.getSessionInfoForRead(payload.sessionId),
 				this.getProviderSettingsCatalog(false).catch(() => undefined),
 			]);
@@ -1426,10 +1543,10 @@ export class SidebarProvider
 	): Promise<void> {
 		try {
 			const [cachedExport, sessionInfo] = await Promise.all([
-				this.getSessionExportData(sessionId),
+				this.sessionHistory.getExportData(sessionId),
 				this.getSessionInfoForRead(sessionId),
 			]);
-			const items = this.getTimelineItemsFromSessionExport(cachedExport);
+			const items = this.sessionHistory.getTimelineItems(cachedExport);
 			const revertMessageId =
 				typeof sessionInfo.revert?.messageID === "string"
 					? sessionInfo.revert.messageID
@@ -2031,198 +2148,73 @@ export class SidebarProvider
 		requestId: string,
 		scope: ProviderSettingsScope,
 		forceRefresh: boolean,
+		sourceId?: string,
 	): Promise<void> {
-		try {
-			const snapshot = await this.buildProviderSettingsSnapshot(scope, forceRefresh);
-			this.respond(webview, {
-				type: "provider.settings.get.response",
-				requestId,
-				ok: true,
-				payload: snapshot,
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "读取 provider 配置失败。");
-		}
+		return this.providerSettingsController.handleProviderSettingsGetRequest(webview, requestId, scope, forceRefresh, sourceId);
 	}
 
-	private async handleProviderSettingsModelsRequest(
+private async handleProviderSettingsModelsRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		providerId: string,
 		forceRefresh: boolean,
 	): Promise<void> {
-		try {
-			const catalog = await this.getProviderSettingsCatalog(forceRefresh);
-			this.respond(webview, {
-				type: "provider.settings.models.response",
-				requestId,
-				ok: true,
-				payload: {
-					providerId,
-					models: catalog.modelsByProvider.get(providerId) ?? [],
-				},
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "读取 provider 模型目录失败。");
-		}
+		return this.providerSettingsController.handleProviderSettingsModelsRequest(webview, requestId, providerId, forceRefresh);
 	}
 
-	private async handleProviderSettingsUpstreamModelsRequest(
+private async handleProviderSettingsUpstreamModelsRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		scope: ProviderSettingsScope,
 		draft: ProviderSettingsDraft,
 		endpoint: string,
+		sourceId?: string,
 	): Promise<void> {
-		try {
-			const result = await fetchProviderUpstreamModels(scope, draft, endpoint, {
-				...this.getProviderSettingsPathContext(),
-			});
-			this.respond(webview, {
-				type: "provider.settings.upstreamModels.response",
-				requestId,
-				ok: true,
-				payload: {
-					providerId: draft.id,
-					endpoint: result.endpoint,
-					models: result.models,
-				},
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "拉取上游模型失败。");
-		}
+		return this.providerSettingsController.handleProviderSettingsUpstreamModelsRequest(webview, requestId, scope, draft, endpoint, sourceId);
 	}
 
-	private async handleProviderSettingsSaveRequest(
+private async handleProviderSettingsSaveRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		scope: ProviderSettingsScope,
 		revision: string,
 		draft: ProviderSettingsDraft,
+		sourceId?: string,
 	): Promise<void> {
-		try {
-			await saveProviderConfigDraft(
-				scope,
-				revision,
-				draft,
-				this.getProviderSettingsPathContext(
-					await this.isV2Runtime() ? "v2" : "v1",
-				),
-			);
-			try {
-				await this.syncProviderCredential(draft);
-			} catch (error) {
-				const detail = error instanceof Error ? error.message : String(error);
-				throw new Error(`配置文件已保存，但 credential 更新失败：${detail}`);
-			}
-			try {
-				await this.reloadServeConfiguration();
-			} catch (error) {
-				const detail = error instanceof Error ? error.message : String(error);
-				throw new Error(`配置文件已保存，但 OpenCode 重新载入配置失败：${detail}`);
-			}
-			this.invalidateProviderCaches();
-			const snapshot = await this.buildProviderSettingsSnapshot(scope, true);
-			this.respond(webview, {
-				type: "provider.settings.save.response",
-				requestId,
-				ok: true,
-				payload: snapshot,
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "保存 provider 配置失败。");
-		}
+		return this.providerSettingsController.handleProviderSettingsSaveRequest(webview, requestId, scope, revision, draft, sourceId);
 	}
 
-	private async handleProviderSettingsDeleteRequest(
+private async handleProviderSettingsDeleteRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		scope: ProviderSettingsScope,
 		revision: string,
 		providerId: string,
+		sourceId?: string,
 	): Promise<void> {
-		try {
-			await deleteProviderConfigDraft(
-				scope,
-				revision,
-				providerId,
-				this.getProviderSettingsPathContext(
-					await this.isV2Runtime() ? "v2" : "v1",
-				),
-			);
-			await this.reloadServeConfiguration();
-			this.invalidateProviderCaches();
-			const snapshot = await this.buildProviderSettingsSnapshot(scope, true);
-			this.respond(webview, {
-				type: "provider.settings.delete.response",
-				requestId,
-				ok: true,
-				payload: snapshot,
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "删除 provider 配置失败。");
-		}
+		return this.providerSettingsController.handleProviderSettingsDeleteRequest(webview, requestId, scope, revision, providerId, sourceId);
 	}
 
-	private async handleProviderSettingsOpenConfigRequest(
+private async handleProviderSettingsOpenConfigRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		scope: ProviderSettingsScope,
+		sourceId?: string,
 	): Promise<void> {
-		try {
-			const document = await ensureProviderConfigFile(
-				scope,
-				this.getProviderSettingsPathContext(),
-			);
-			const textDocument = await vscode.workspace.openTextDocument(
-				vscode.Uri.file(document.path),
-			);
-			await vscode.window.showTextDocument(textDocument, {
-				preview: false,
-				preserveFocus: false,
-			});
-			this.respond(webview, {
-				type: "provider.settings.openConfig.response",
-				requestId,
-				ok: true,
-				payload: { scope, path: document.path },
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "打开 provider 配置失败。");
-		}
+		return this.providerSettingsController.handleProviderSettingsOpenConfigRequest(webview, requestId, scope, sourceId);
 	}
 
-	private async handleProviderAuthApiRequest(
+private async handleProviderAuthApiRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		providerId: string,
 		key: string,
 		metadata: V2FormAnswer,
 	): Promise<void> {
-		try {
-			const body = {
-				type: "api",
-				key,
-				...(Object.keys(metadata).length > 0 ? { metadata } : {}),
-			};
-			await this.requestServeNoContent(`/auth/${encodeURIComponent(providerId)}`, {
-				method: "PUT",
-				body: JSON.stringify(body),
-				includeCwd: false,
-			});
-			this.invalidateProviderCaches();
-			this.respond(webview, {
-				type: "provider.auth.api.response",
-				requestId,
-				ok: true,
-				payload: { providerId },
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "保存 Provider API key 失败。");
-		}
+		return this.providerSettingsController.handleProviderAuthApiRequest(webview, requestId, providerId, key, metadata);
 	}
 
-	private async handleProviderAuthOAuthAuthorizeRequest(
+private async handleProviderAuthOAuthAuthorizeRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		providerId: string,
@@ -2230,58 +2222,10 @@ export class SidebarProvider
 		inputs: V2FormAnswer,
 		flowId = requestId,
 	): Promise<void> {
-		if (this.disposed) return;
-		const previous = this.providerOAuthFlows.get(flowId);
-		if (previous) {
-			void this.cancelProviderOAuthFlow(previous).catch((error) =>
-				logWarn(`取消旧 Provider OAuth 登录失败：${error instanceof Error ? error.message : String(error)}`),
-			);
-		}
-		const flow: ProviderOAuthFlow = {
-			flowId, providerId, method, webview,
-			controller: new AbortController(), cwd: this.getDefaultCwd() ?? "",
-		};
-		this.providerOAuthFlows.set(flowId, flow);
-		try {
-			flow.endpoint = await ensureServeRunning(flow.cwd || undefined);
-			if (!this.isCurrentProviderOAuthFlow(flow)) return;
-			const authorization = await this.requestServeJson<ProviderAuthAuthorization | null>(
-				`/provider/${encodeURIComponent(providerId)}/oauth/authorize`,
-				{
-					method: "POST",
-					body: JSON.stringify({ method, inputs }),
-					cwd: flow.cwd,
-					endpoint: flow.endpoint,
-					signal: flow.controller.signal,
-				},
-			);
-			if (!authorization) {
-				throw new Error("OpenCode 未返回 OAuth 授权信息。");
-			}
-			flow.authorization = authorization;
-			if (!this.isCurrentProviderOAuthFlow(flow)) {
-				await this.cancelProviderOAuthFlow(flow);
-				return;
-			}
-			await this.openProviderAuthUrl(authorization.url);
-			if (!this.isCurrentProviderOAuthFlow(flow)) return;
-			this.respond(webview, {
-				type: "provider.auth.oauth.authorize.response",
-				requestId,
-				ok: true,
-				payload: { providerId, method, authorization, flowId },
-			});
-		} catch (error) {
-			const active = this.isCurrentProviderOAuthFlow(flow);
-			await this.cancelProviderOAuthFlow(flow).catch((cleanupError) =>
-				logWarn(`清理 Provider OAuth 登录失败：${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`),
-			);
-			if (!active) return;
-			this.respondError(webview, requestId, error, "启动 Provider OAuth 登录失败。");
-		}
+		return this.providerSettingsController.handleProviderAuthOAuthAuthorizeRequest(webview, requestId, providerId, method, inputs, flowId);
 	}
 
-	private async handleProviderAuthOAuthCallbackRequest(
+private async handleProviderAuthOAuthCallbackRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		providerId: string,
@@ -2290,226 +2234,108 @@ export class SidebarProvider
 		flowId?: string,
 		attemptID?: string,
 	): Promise<void> {
-		let flow: ProviderOAuthFlow | undefined;
-		try {
-			flow = this.findProviderOAuthFlow(webview, providerId, method, flowId, attemptID);
-			if (!flow || !flow.authorization || !this.isCurrentProviderOAuthFlow(flow)) {
-				throw new Error("Provider OAuth 登录已结束，请重新启动授权。");
-			}
-			const authorization = flow.authorization;
-			await this.requestServeJson<boolean>(
-				`/provider/${encodeURIComponent(providerId)}/oauth/callback`,
-				{
-					method: "POST",
-					body: JSON.stringify({ method, ...(code ? { code } : {}),
-						...(authorization.attemptID ? { attemptID: authorization.attemptID } : {}) }),
-					cwd: flow.cwd,
-					endpoint: flow.endpoint,
-					signal: flow.controller.signal,
-				},
-			);
-			if (!this.isCurrentProviderOAuthFlow(flow)) return;
-			this.providerOAuthFlows.delete(flow.flowId);
-			this.invalidateProviderCaches();
-			this.respond(webview, {
-				type: "provider.auth.oauth.callback.response",
-				requestId,
-				ok: true,
-				payload: { providerId, flowId: flow.flowId, attemptID: authorization.attemptID },
-			});
-		} catch (error) {
-			if (flow) {
-				const active = this.isCurrentProviderOAuthFlow(flow);
-				await this.cancelProviderOAuthFlow(flow).catch((cleanupError) =>
-					logWarn(`清理 Provider OAuth 登录失败：${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`),
-				);
-				if (!active) return;
-			}
-			if (this.disposed) return;
-			this.respondError(webview, requestId, error, "完成 Provider OAuth 登录失败。");
-		}
+		return this.providerSettingsController.handleProviderAuthOAuthCallbackRequest(webview, requestId, providerId, method, code, flowId, attemptID);
 	}
 
-	private isCurrentProviderOAuthFlow(flow: ProviderOAuthFlow): boolean {
-		return !this.disposed && !flow.controller.signal.aborted
-			&& this.providerOAuthFlows.get(flow.flowId) === flow;
+public isCurrentProviderOAuthFlow(flow: ProviderOAuthFlow): boolean {
+		return this.providerSettingsController.isCurrentProviderOAuthFlow(flow);
 	}
 
-	private findProviderOAuthFlow(
+public findProviderOAuthFlow(
 		webview: vscode.Webview, providerId: string, method: number,
 		flowId?: string, attemptID?: string,
 	): ProviderOAuthFlow | undefined {
-		const flows = flowId ? [this.providerOAuthFlows.get(flowId)] : [...this.providerOAuthFlows.values()];
-		const matches = flows.filter((flow): flow is ProviderOAuthFlow => flow !== undefined
-			&& flow.webview === webview && flow.providerId === providerId && flow.method === method
-			&& (!attemptID || flow.authorization?.attemptID === attemptID));
-		return matches.length === 1 ? matches[0] : undefined;
+		return this.providerSettingsController.findProviderOAuthFlow(webview, providerId, method, flowId, attemptID);
 	}
 
-	private async cancelProviderOAuthFlow(flow: ProviderOAuthFlow): Promise<void> {
-		flow.controller.abort();
-		if (this.providerOAuthFlows.get(flow.flowId) === flow) this.providerOAuthFlows.delete(flow.flowId);
-		if (flow.endpoint?.apiVersion === "v2" && flow.authorization?.attemptID) {
-			await this.requestServeJson<boolean>(`/provider/${encodeURIComponent(flow.providerId)}/oauth/cancel`, {
-				method: "POST", cwd: flow.cwd, endpoint: flow.endpoint,
-				signal: AbortSignal.timeout(6_000),
-				body: JSON.stringify({ method: flow.method, attemptID: flow.authorization.attemptID }),
-			});
-		}
+public async cancelProviderOAuthFlow(flow: ProviderOAuthFlow): Promise<void> {
+		return this.providerSettingsController.cancelProviderOAuthFlow(flow);
 	}
 
-	private async handleProviderAuthOAuthCancelRequest(
+private async handleProviderAuthOAuthCancelRequest(
 		webview: vscode.Webview, requestId: string, providerId: string, method: number,
 		flowId: string, attemptID?: string,
 	): Promise<void> {
-		try {
-			const flow = this.findProviderOAuthFlow(webview, providerId, method, flowId, attemptID);
-			if (!flow && this.providerOAuthFlows.has(flowId)) {
-				throw new Error("Provider OAuth 登录标识不匹配。");
-			}
-			if (flow) await this.cancelProviderOAuthFlow(flow);
-			if (this.disposed) return;
-			this.respond(webview, {
-				type: "provider.auth.oauth.cancel.response", requestId, ok: true,
-				payload: { providerId, flowId },
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "取消 Provider OAuth 登录失败。");
-		}
+		return this.providerSettingsController.handleProviderAuthOAuthCancelRequest(webview, requestId, providerId, method, flowId, attemptID);
 	}
 
-	private async handleProviderAuthDisconnectRequest(
+private async handleProviderAuthDisconnectRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		providerId: string,
 	): Promise<void> {
-		try {
-			await this.requestServeNoContent(`/auth/${encodeURIComponent(providerId)}`, {
-				method: "DELETE",
-				includeCwd: false,
-			});
-			this.invalidateProviderCaches();
-			this.respond(webview, {
-				type: "provider.auth.disconnect.response",
-				requestId,
-				ok: true,
-				payload: { providerId },
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "移除 Provider 登录凭据失败。");
-		}
+		return this.providerSettingsController.handleProviderAuthDisconnectRequest(webview, requestId, providerId);
 	}
 
-	private async handleProviderAuthOpenExternalRequest(
+private async handleProviderAuthOpenExternalRequest(
 		webview: vscode.Webview,
 		requestId: string,
 		url: string,
 	): Promise<void> {
-		try {
-			await this.openProviderAuthUrl(url);
-			this.respond(webview, {
-				type: "provider.auth.openExternal.response",
-				requestId,
-				ok: true,
-				payload: { url },
-			});
-		} catch (error) {
-			this.respondError(webview, requestId, error, "打开 Provider 授权链接失败。");
-		}
+		return this.providerSettingsController.handleProviderAuthOpenExternalRequest(webview, requestId, url);
 	}
 
-	private async openProviderAuthUrl(value: string): Promise<void> {
-		let url: URL;
-		try {
-			url = new URL(value);
-		} catch {
-			throw new Error("OpenCode 返回了无效的授权链接。");
-		}
-		if (url.protocol !== "https:" && url.protocol !== "http:") {
-			throw new Error("只允许打开 HTTP 或 HTTPS 授权链接。");
-		}
-		const opened = await vscode.env.openExternal(vscode.Uri.parse(url.toString(), true));
-		if (!opened) {
-			throw new Error("系统未能打开默认浏览器。");
-		}
+public async openProviderAuthUrl(value: string): Promise<void> {
+		return this.providerSettingsController.openProviderAuthUrl(value);
 	}
 
-	private getProviderSettingsPathContext(
+public getProviderSettingsPathContext(
 		configVersion?: "v1" | "v2",
+		scope?: ProviderSettingsScope,
+		sourceId?: string,
 	): ProviderSettingsPathOptions {
-		return {
-			workspaceFolder: this.getDefaultCwd(),
-			...(configVersion ? { configVersion } : {}),
-		};
+		return this.providerSettingsController.getProviderSettingsPathContext(configVersion, scope, sourceId);
 	}
 
-	private async buildProviderSettingsSnapshot(
+public assertProviderSettingsWorkspace(cwd: string | undefined): void {
+		this.providerSettingsController.assertProviderSettingsWorkspace(cwd);
+	}
+
+public async buildProviderSettingsSnapshot(
 		scope: ProviderSettingsScope,
 		forceRefresh: boolean,
+		sourceId?: string,
 	): Promise<ProviderSettingsSnapshot> {
-		const configVersion = await this.isV2Runtime() ? "v2" : "v1";
-		const [document, catalog, storedCredentials] = await Promise.all([
-			readProviderConfigDocument(
-				scope,
-				this.getProviderSettingsPathContext(configVersion),
-			),
-			this.getProviderSettingsCatalog(forceRefresh),
-			this.loadStoredProviderCredentials(),
-		]);
-		const providerIdentities = new Map(
-			catalog.entries.map((entry) => [entry.id, { id: entry.id, label: entry.label }]),
-		);
-		const configuredProviders = {
-			...(
-				isRecord(document.config.provider)
-					? document.config.provider
-					: {}
-			),
-			...(
-				isRecord(document.config.providers)
-					? document.config.providers
-					: {}
-			),
-		};
-		for (const [id, value] of Object.entries(configuredProviders)) {
-			const provider = isRecord(value) ? value : undefined;
-			providerIdentities.set(id, {
-				id,
-				label: typeof provider?.name === "string" && provider.name.trim() ? provider.name : id,
-			});
-		}
-		const storedCredentialProviderIds = resolveStoredCredentialProviderIds(
-			storedCredentials,
-			[...providerIdentities.values()],
-		);
-		const storedCredentialTypes = resolveStoredCredentialTypes(
-			storedCredentials,
-			[...providerIdentities.values()],
-		);
-		const configured = providerConfigToDrafts(document.config, {
-			connectedProviderIds: catalog.connectedProviderIds,
-			storedCredentialProviderIds,
-			knownProviderIds: catalog.builtInProviderIds,
-			configVersion,
-		});
-		const catalogEntries = catalog.entries.map((entry) => ({
-			...entry,
-			credentialStored: storedCredentialProviderIds.has(entry.id),
-			credentialType: storedCredentialTypes.get(entry.id) ?? null,
-		}));
-		return {
-			scope,
-			path: document.path,
-			exists: document.exists,
-			revision: document.revision,
-			workspaceAvailable: document.workspaceAvailable,
-			customConfigPath: document.customConfigPath,
-			catalog: mergeConfiguredCatalogEntries(catalogEntries, configured),
-			configured,
-		};
+		return this.providerSettingsController.buildProviderSettingsSnapshot(scope, forceRefresh, sourceId);
 	}
 
-	private async loadStoredProviderCredentials(): Promise<ReturnType<typeof parseAuthList>> {
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+private async loadStoredProviderCredentials(): Promise<ReturnType<typeof parseAuthList>> {
 		try {
 			if (await this.isV2Runtime()) {
 				const payload = await this.requestServeJson<unknown>("/auth");
@@ -2760,6 +2586,563 @@ export class SidebarProvider
 					: {}),
 			},
 		});
+	}
+
+	private getResourceConfigurationPathContext(): ResourceConfigurationOptions {
+		const uri = vscode.workspace.workspaceFolders?.[0]?.uri;
+		return {
+			workspaceFolder: uri?.scheme === "file" ? uri.fsPath : undefined,
+			canCreate: this.isSupportedHost() && vscode.workspace.isTrusted === true,
+		};
+	}
+
+	private async readResourceConfigurationSnapshot(
+		kind: ResourceConfigurationKind,
+	): Promise<ResourceConfigurationSnapshot> {
+		let nativeSources: NativeResourceConfigSource[] = [];
+		let skills: ComposerSkillSummary[] = [];
+		const errors: string[] = [];
+		try {
+			const v2 = await this.isV2Runtime();
+			const [sourcesResult, skillsResult] = await Promise.allSettled([
+				v2
+					? this.requestServeJson<NativeResourceConfigSource[]>("/config/sources")
+					: Promise.resolve([] as NativeResourceConfigSource[]),
+				kind === "skills"
+					? this.requestServeJson<unknown[]>("/skill")
+					: Promise.resolve([] as unknown[]),
+			]);
+			if (sourcesResult.status === "fulfilled") {
+				nativeSources = sourcesResult.value;
+			} else {
+				errors.push("OpenCode configuration sources are unavailable.");
+			}
+			if (skillsResult.status === "fulfilled") {
+				skills = normalizeComposerSkills(skillsResult.value);
+			} else {
+				errors.push("Skill sources are unavailable.");
+			}
+		} catch {
+			errors.push("OpenCode configuration sources are unavailable.");
+		}
+		const snapshot = await listResourceConfiguration(kind, {
+			...this.getResourceConfigurationPathContext(),
+			nativeSources,
+			skills,
+		});
+		snapshot.errors = [...errors, ...snapshot.errors].slice(0, 20);
+		return snapshot;
+	}
+
+	private async handleResourceConfigurationListRequest(
+		webview: vscode.Webview,
+		requestId: string,
+		kind: ResourceConfigurationKind,
+	): Promise<void> {
+		const generation = (this.resourceConfigurationListGenerations.get(kind) ?? 0) + 1;
+		this.resourceConfigurationListGenerations.set(kind, generation);
+		try {
+			const snapshot = await this.readResourceConfigurationSnapshot(kind);
+			if (this.disposed) return;
+			if (this.resourceConfigurationListGenerations.get(kind) === generation) {
+				this.resourceConfigurationSnapshots.set(kind, snapshot);
+			}
+			this.respond(webview, {
+				type: "resources.config.list.response",
+				requestId,
+				ok: true,
+				payload: { kind, snapshot },
+			});
+		} catch (error) {
+			this.respondError(webview, requestId, error, "获取配置来源失败。");
+		}
+	}
+
+	private getResourceConfigurationSource(
+		kind: ResourceConfigurationKind,
+		sourceId: string,
+	): ResourceConfigurationSource {
+		const snapshot = this.resourceConfigurationSnapshots.get(kind);
+		if (!snapshot) {
+			throw new Error("Unknown configuration source. Refresh the configuration list.");
+		}
+		return resolveResourceConfigurationSource(sourceId, snapshot);
+	}
+
+	private recordCreatedResourceConfigurationSource(
+		source: ResourceConfigurationSource,
+	): void {
+		for (const [kind, snapshot] of this.resourceConfigurationSnapshots) {
+			if (source.kind !== "config"
+				&& !(source.kind === "agent" && kind === "agents")
+				&& !(source.kind === "skill" && kind === "skills")) {
+				continue;
+			}
+			const matches = (entry: ResourceConfigurationSource) => entry.id === source.id
+				|| (entry.path === source.path && entry.kind === source.kind && entry.scope === source.scope);
+			const exists = snapshot.sources.some(matches);
+			this.resourceConfigurationListGenerations.set(
+				kind,
+				(this.resourceConfigurationListGenerations.get(kind) ?? 0) + 1,
+			);
+			this.resourceConfigurationSnapshots.set(kind, {
+				...snapshot,
+				sources: exists
+					? snapshot.sources.map((entry) => matches(entry) ? source : entry)
+					: [...snapshot.sources, source],
+			});
+		}
+	}
+
+	private async openResourceConfigurationDocument(
+		source: ResourceConfigurationSource,
+		line?: number,
+		column?: number,
+	): Promise<void> {
+		await assertResourceConfigurationSource(source);
+		if (!source.path || this.disposed) return;
+		const document = await vscode.workspace.openTextDocument(vscode.Uri.file(source.path));
+		if (this.disposed) return;
+		const editor = await vscode.window.showTextDocument(document, {
+			preview: false,
+			preserveFocus: false,
+		});
+		if (line) {
+			const lineIndex = Math.min(line - 1, Math.max(0, document.lineCount - 1));
+			const columnIndex = Math.min((column ?? 1) - 1, document.lineAt(lineIndex).text.length);
+			const position = new vscode.Position(lineIndex, columnIndex);
+			editor.selection = new vscode.Selection(position, position);
+			editor.revealRange(
+				new vscode.Range(position, position),
+				vscode.TextEditorRevealType.InCenterIfOutsideViewport,
+			);
+		}
+	}
+
+	private async handleResourceConfigurationOpenRequest(
+		webview: vscode.Webview,
+		requestId: string,
+		kind: ResourceConfigurationKind,
+		sourceId: string,
+		line?: number,
+		column?: number,
+	): Promise<void> {
+		try {
+			const source = this.getResourceConfigurationSource(kind, sourceId);
+			await this.openResourceConfigurationDocument(source, line, column);
+			if (this.disposed || !source.path) return;
+			this.respond(webview, {
+				type: "resources.config.open.response",
+				requestId,
+				ok: true,
+				payload: { sourceId, path: source.path },
+			});
+		} catch (error) {
+			this.respondError(webview, requestId, error, "打开配置来源失败。");
+		}
+	}
+
+	private async handleResourceConfigurationCreateRequest(
+		webview: vscode.Webview,
+		requestId: string,
+		kind: ResourceDefinitionKind,
+		scope: "workspace" | "global",
+		name?: string,
+		mode?: ResourceAgentMode,
+	): Promise<void> {
+		try {
+			if (this.disposed) return;
+			if (vscode.workspace.isTrusted !== true) {
+				throw new Error("Workspace trust is required to create configuration files.");
+			}
+			if (this.currentRun || this.runStartReservation) {
+				throw new Error("Wait for the current task before creating configuration files.");
+			}
+			if (this.planMutationPending) {
+				throw new Error("Plan file creation is in progress. Try again shortly.");
+			}
+			if (this.resourceConfigurationMutationPending) {
+				throw new Error("Configuration file creation is already in progress.");
+			}
+			this.resourceConfigurationMutationPending = true;
+			try {
+				const source = await createResourceDefinition(
+					kind,
+					scope,
+					name,
+					mode,
+					this.getResourceConfigurationPathContext(),
+				);
+				this.recordCreatedResourceConfigurationSource(source);
+				await this.openResourceConfigurationDocument(source);
+				if (this.disposed) return;
+				this.respond(webview, {
+					type: "resources.config.create.response",
+					requestId,
+					ok: true,
+					payload: { source },
+				});
+			} finally {
+				this.resourceConfigurationMutationPending = false;
+			}
+		} catch (error) {
+			this.respondError(webview, requestId, error, "新建配置文件失败。");
+		}
+	}
+
+	private async handleResourceConfigurationValidateRequest(
+		webview: vscode.Webview,
+		requestId: string,
+		kind: ResourceConfigurationKind,
+		sourceId: string,
+	): Promise<void> {
+		try {
+			const source = this.getResourceConfigurationSource(kind, sourceId);
+			await assertResourceConfigurationSource(source);
+			const normalize = (value: string) => process.platform === "win32"
+				? path.normalize(value).toLowerCase()
+				: path.normalize(value);
+			const document = vscode.workspace.textDocuments.find((entry) =>
+				entry.uri.scheme === "file"
+				&& source.path !== undefined
+				&& normalize(entry.uri.fsPath) === normalize(source.path),
+			);
+			const version = document?.version;
+			const validation = await validateResourceConfiguration(
+				source,
+				document?.getText(),
+				document?.isDirty ?? false,
+			);
+			if (document && (document.version !== version || document.isClosed
+				|| !vscode.workspace.textDocuments.includes(document))) {
+				throw new Error("The document changed during syntax checking. Check it again.");
+			}
+			if (document) validation.dirty = document.isDirty;
+			if (this.disposed) return;
+			this.respond(webview, {
+				type: "resources.config.validate.response",
+				requestId,
+				ok: true,
+				payload: validation,
+			});
+		} catch (error) {
+			this.respondError(webview, requestId, error, "检查配置语法失败。");
+		}
+	}
+
+	private async handlePlansListRequest(webview: vscode.Webview, requestId: string): Promise<void> {
+		try {
+			if (this.disposed) return;
+			const snapshot = await this.planWorkflow.list(this.isSupportedHost() && vscode.workspace.isTrusted === true);
+			if (this.disposed) return;
+			this.respond(webview, {
+				type: "plans.list.response", requestId, ok: true,
+				payload: { snapshot: { ...snapshot, plans: snapshot.plans.map((plan) => this.decoratePlanSummary(plan)) } },
+			});
+			this.postRunSnapshot(webview);
+		} catch (error) {
+			if (this.disposed) return;
+			this.respondError(webview, requestId, error, "Could not list project plans.");
+		}
+	}
+
+	private async handlePlansSourceRequest(
+		webview: vscode.Webview, requestId: string, sessionId: string, messageId: string,
+	): Promise<void> {
+		try {
+			if (this.disposed) return;
+			const source = await this.planWorkflow.source(sessionId, messageId);
+			if (this.disposed) return;
+			this.respond(webview, { type: "plans.source.response", requestId, ok: true, payload: source });
+		} catch (error) {
+			if (this.disposed) return;
+			this.respondError(webview, requestId, error, "Could not review this response.");
+		}
+	}
+
+	private async handlePlansCreateRequest(
+		webview: vscode.Webview, requestId: string, sourceId: string, title: string,
+	): Promise<void> {
+		try {
+			if (this.disposed) return;
+			if (!this.isSupportedHost() || vscode.workspace.isTrusted !== true) {
+				throw new Error("Workspace trust is required to save plans.");
+			}
+			if (this.currentRun || this.runStartReservation) {
+				throw new Error("Wait for the current task before saving plans.");
+			}
+			if (this.planMutationPending || this.resourceConfigurationMutationPending) {
+				throw new Error("A workspace file is being created. Try again shortly.");
+			}
+			this.planMutationPending = true;
+			try {
+				const plan = await this.planWorkflow.create(sourceId, title);
+				if (this.disposed) return;
+				this.respond(webview, {
+					type: "plans.create.response", requestId, ok: true,
+					payload: { plan: this.decoratePlanSummary(plan) },
+				});
+			} finally {
+				this.planMutationPending = false;
+			}
+		} catch (error) {
+			if (this.disposed) return;
+			this.respondError(webview, requestId, error, "Could not save this plan.");
+		}
+	}
+
+	private async handlePlansOpenRequest(
+		webview: vscode.Webview, requestId: string, id: string,
+	): Promise<void> {
+		try {
+			if (this.disposed) return;
+			const plan = await this.planWorkflow.resolve(id);
+			const document = await vscode.workspace.openTextDocument(vscode.Uri.file(plan.path));
+			await this.planWorkflow.resolve(id);
+			if (this.disposed) return;
+			await vscode.window.showTextDocument(document, { preview: false, preserveFocus: false });
+			if (this.disposed) return;
+			this.respond(webview, {
+				type: "plans.open.response", requestId, ok: true, payload: { id, path: plan.path },
+			});
+		} catch (error) {
+			if (this.disposed) return;
+			this.respondError(webview, requestId, error, "Could not open this plan.");
+		}
+	}
+
+	private async handlePlansPrepareRequest(
+		webview: vscode.Webview, requestId: string, id: string, options: PlanExecutionOptions,
+	): Promise<void> {
+		try {
+			if (this.disposed) return;
+			const preparation = await this.planWorkflow.prepare(id, options);
+			if (this.disposed) return;
+			this.respond(webview, {
+				type: "plans.prepare.response", requestId, ok: true,
+				payload: { ...preparation, plan: this.decoratePlanSummary(preparation.plan) },
+			});
+		} catch (error) {
+			if (this.disposed) return;
+			this.respondError(webview, requestId, error, "Could not review this plan.");
+		}
+	}
+
+	private async handlePlansExecuteRequest(
+		webview: vscode.Webview, requestId: string, preparationId: string,
+	): Promise<void> {
+		try {
+			if (this.disposed) return;
+			const reviewed = this.planWorkflow.takePreparation(preparationId);
+			const preparation = reviewed.preparation;
+			await this.handleRunStartRequest(webview, requestId, {
+				message: formatApprovedPlanPrompt(preparation),
+				model: preparation.options.model,
+				agent: preparation.options.agent,
+				...(preparation.options.sessionMode === "source" ? { sessionId: preparation.plan.sourceSessionId } : {}),
+				title: preparation.plan.title,
+				thinking: preparation.options.thinking,
+				variant: preparation.options.variant,
+			}, { preparation, verify: reviewed.verify });
+		} catch (error) {
+			if (this.disposed) return;
+			this.respondError(webview, requestId, error, "Could not start this plan.");
+		}
+	}
+
+	private async readVerifiedPlanSource(sessionId: string, messageId: string): Promise<VerifiedPlanSource> {
+		const cwd = this.getPlanWorkspaceFolder();
+		if (!cwd || !this.isSupportedHost()) throw new Error("Open a supported workspace before saving plans.");
+		let initial: SessionInfoResponse;
+		let latest: SessionInfoResponse;
+		let rawMessages: unknown;
+		try {
+			initial = await this.getSessionInfoForRead(sessionId);
+			await this.assertPlanSessionWorkspace(initial, cwd);
+			rawMessages = await this.getSessionMessagesForRead(sessionId, new AbortController().signal);
+			latest = await this.getSessionInfoForRead(sessionId);
+		} catch {
+			throw new Error("The source response could not be read. Refresh the conversation.");
+		}
+		await this.assertPlanSessionWorkspace(latest, cwd);
+		if ((latest.id !== undefined && latest.id !== sessionId)
+			|| JSON.stringify(initial.revert ?? null) !== JSON.stringify(latest.revert ?? null)) {
+			throw new Error("The conversation changed during review. Refresh it before saving.");
+		}
+		const visible = applyRevertToExportMessages(parseSessionMessageRecords(rawMessages), latest.revert ?? undefined);
+		const matches = visible.filter((message) => isRecord(message.info) && message.info.id === messageId);
+		const source = matches.length === 1 ? matches[0] : undefined;
+		const info = source && isRecord(source.info) ? source.info : undefined;
+		if (!source || !info || (info.sessionID !== undefined && info.sessionID !== sessionId)
+			|| (info.error !== undefined && info.error !== null)) {
+			throw new Error("Only an available, completed assistant response can be saved as a plan.");
+		}
+		const message = liveMessagesToTranscript([{
+			info,
+			parts: source.parts.filter((part) => !isRecord(part) || part.synthetic !== true),
+		}])[0];
+		if (!message || !isCompletedPlanSource(message)) {
+			throw new Error("Only an available, completed assistant response can be saved as a plan.");
+		}
+		return {
+			sessionId, messageId,
+			title: (typeof latest.title === "string" ? latest.title : "Plan")
+				.replace(/\p{Cc}/gu, " ").trim().slice(0, 160) || "Plan",
+			text: getPlanText(message.parts),
+		};
+	}
+
+	private getPlanWorkspaceFolder(): string | undefined {
+		const uri = vscode.workspace.workspaceFolders?.[0]?.uri;
+		return uri && ["file", "vscode-remote"].includes(uri.scheme) ? this.getDefaultCwd() : undefined;
+	}
+
+	private async assertPlanSessionWorkspace(info: SessionInfoResponse, cwd: string): Promise<void> {
+		if (typeof info.directory !== "string" || !path.isAbsolute(info.directory)) {
+			throw new Error("The source conversation workspace could not be verified.");
+		}
+		const [workspace, source] = await Promise.all([
+			fs.promises.realpath(cwd), fs.promises.realpath(info.directory),
+		]);
+		if (planPathKey(workspace) !== planPathKey(source) || planPathKey(this.getDefaultCwd() ?? "") !== planPathKey(cwd)) {
+			throw new Error("The source conversation belongs to a different workspace.");
+		}
+	}
+
+	private readPlanEditorBuffer(filePath: string): PlanEditorBuffer | undefined {
+		if (this.disposed) return undefined;
+		const document = vscode.workspace.textDocuments.find((entry) =>
+			["file", "vscode-remote"].includes(entry.uri.scheme)
+			&& !entry.isClosed && planPathKey(entry.uri.fsPath) === planPathKey(filePath),
+		);
+		if (!document) return undefined;
+		this.observePlanEditorTabs();
+		const version = document.version;
+		const key = planPathKey(filePath);
+		const lifetime = this.planEditorLifetimes.get(key) ?? Symbol();
+		this.planEditorLifetimes.delete(key);
+		this.planEditorLifetimes.set(key, lifetime);
+		if (this.planEditorLifetimes.size > 200) {
+			this.planEditorLifetimes.delete(this.planEditorLifetimes.keys().next().value!);
+		}
+		return {
+			text: document.getText(),
+			dirty: document.isDirty,
+			isCurrent: () => !document.isClosed && document.version === version
+				&& vscode.workspace.textDocuments.includes(document)
+				&& this.planEditorLifetimes.get(key) === lifetime,
+		};
+	}
+
+	private observePlanEditorTabs(): void {
+		if (this.planEditorTabSubscription) return;
+		// VS Code can retain the same document model after its last editor tab closes.
+		this.planEditorTabSubscription = vscode.window.tabGroups?.onDidChangeTabs((event) => {
+			for (const tab of event.closed) {
+				const input = tab.input;
+				const uris = input instanceof vscode.TabInputText ? [input.uri]
+					: input instanceof vscode.TabInputTextDiff ? [input.original, input.modified] : [];
+				for (const uri of uris) {
+					if (!["file", "vscode-remote"].includes(uri.scheme)) continue;
+					const key = planPathKey(uri.fsPath);
+					if (this.planEditorLifetimes.has(key)) this.planEditorLifetimes.set(key, Symbol());
+				}
+			}
+		});
+	}
+
+	private async validatePlanExecutionOptions(options: PlanExecutionOptions, plan: PlanSummary): Promise<void> {
+		if (!this.isSupportedHost() || vscode.workspace.isTrusted !== true) {
+			throw new Error("Workspace trust is required to run plans.");
+		}
+		if (options.agent.trim().toLowerCase() === "plan") throw new Error("Choose an execution agent other than Plan.");
+		let agents: AgentSummary[];
+		let models: ModelSummary[];
+		try {
+			if (await this.isV2Runtime()) {
+				agents = await this.fetchV2AgentSummaries();
+			} else {
+				agents = parseAgentList((await agentList({ cwd: this.getDefaultCwd() })).stdout).map((entry) => ({
+					name: entry.name, isPrimary: entry.isPrimary,
+					hidden: LEGACY_HIDDEN_AGENT_NAMES.has(entry.name.trim().toLowerCase()),
+				}));
+			}
+			models = await this.getModelsPayload();
+		} catch {
+			throw new Error("OpenCode model and agent metadata is unavailable.");
+		}
+		if (!agents.some((agent) => agent.name === options.agent && agent.isPrimary !== false && agent.hidden !== true)) {
+			throw new Error("The execution agent is unavailable. Refresh the agent list.");
+		}
+		const model = models.find((entry) => entry.name === options.model);
+		if (!model || (options.variant && !model.variants?.includes(options.variant))
+			|| (options.thinking === true && model.supportsThinking !== true)) {
+			throw new Error("The execution model or thinking option is unavailable. Refresh the model list.");
+		}
+		if (options.sessionMode === "source") {
+			const cwd = this.getDefaultCwd();
+			if (!cwd) throw new Error("Open a workspace before running plans.");
+			const info = await this.getSessionInfoForRead(plan.sourceSessionId);
+			await this.assertPlanSessionWorkspace(info, cwd);
+		}
+		if (vscode.workspace.isTrusted !== true) {
+			throw new Error("Workspace trust is required to run plans.");
+		}
+	}
+
+	private decoratePlanSummary(plan: PlanSummary): PlanSummary {
+		const record = this.planRunRecords.get(plan.id);
+		if (!record) return { ...plan };
+		return {
+			...plan,
+			lastRun: {
+				...record,
+				outcome: record.outcome === "running" && this.currentRun?.requestId !== record.requestId
+					? "unknown" : record.outcome,
+			},
+		};
+	}
+
+	private recordPlanRun(id: string, record: PlanRunRecord): void {
+		this.planRunRecords.set(id, { ...record });
+		while (this.planRunRecords.size > 200) this.planRunRecords.delete(this.planRunRecords.keys().next().value!);
+		const stored = Object.fromEntries(this.planRunRecords);
+		this.planRunPersistence = this.planRunPersistence
+			.then(() => this.workspaceState.update(PLAN_RUNS_WORKSPACE_KEY, stored))
+			.catch(() => { logWarn("Could not persist plan execution metadata."); });
+	}
+
+	private reserveRunStart(requestId: string): RunStartReservation {
+		if (this.disposed) throw new Error("Task startup is no longer available.");
+		if (this.currentRun || this.runStartReservation) throw new Error("已有运行中的任务，请先停止。");
+		if (this.resourceConfigurationMutationPending) {
+			throw new Error("Configuration file creation is in progress. Try again shortly.");
+		}
+		if (this.planMutationPending) throw new Error("Plan file creation is in progress. Try again shortly.");
+		const reservation = { requestId, controller: new AbortController() };
+		this.runStartReservation = reservation;
+		return reservation;
+	}
+
+	private assertRunStartReservation(reservation: RunStartReservation): void {
+		if (this.disposed || reservation.controller.signal.aborted || this.runStartReservation !== reservation) {
+			throw new Error("Task startup was cancelled.");
+		}
+		if (this.currentRun) throw new Error("已有运行中的任务，请先停止。");
+	}
+
+	private assertRunCanSend(requestId: string, signal: AbortSignal, cwd: string | undefined): void {
+		if (this.disposed || this.currentRun?.requestId !== requestId || signal.aborted) {
+			const error = new Error("Task startup was cancelled.");
+			error.name = "AbortError";
+			throw error;
+		}
+		if (planPathKey(this.getDefaultCwd() ?? "") !== planPathKey(cwd ?? "")) {
+			throw new Error("The workspace changed before sending the task.");
+		}
+		if (this.currentRun.planExecution && vscode.workspace.isTrusted !== true) {
+			throw new Error("Workspace trust is required to run plans.");
+		}
 	}
 
 	private async handleMcpSetEnabledRequest(
@@ -3142,103 +3525,95 @@ export class SidebarProvider
 		webview: vscode.Webview,
 		requestId: string,
 		payload: RunPromptPayload,
+		admission?: RunAdmissionOptions,
 	): Promise<void> {
-		if (this.currentRun) {
-			this.respond(webview, {
-				type: "webview.error",
-				requestId,
-				ok: false,
-				error: "已有运行中的任务，请先停止。",
-			});
-			return;
-		}
-
-		if (!this.isSupportedHost()) {
-			this.respond(webview, {
-				type: "webview.error",
-				requestId,
-				ok: false,
-				error:
-					"当前扩展宿主暂不支持运行 opencode。请在 Windows 本机、Linux 本机、Remote-WSL 或 Remote-SSH Linux 中使用。",
-			});
-			return;
-		}
-
-		if (payload.sessionId) {
-			try {
+		let reservation: RunStartReservation | undefined;
+		let controller: AbortController;
+		let startedAt: number;
+		const cwd = this.getDefaultCwd();
+		try {
+			reservation = this.reserveRunStart(requestId);
+			controller = reservation.controller;
+			if (!this.isSupportedHost()) {
+				throw new Error("当前扩展宿主暂不支持运行 opencode。请在 Windows 本机、Linux 本机、Remote-WSL 或 Remote-SSH Linux 中使用。");
+			}
+			if (admission) await admission.verify();
+			this.assertRunStartReservation(reservation);
+			if (payload.sessionId) {
 				const statuses = await this.requestServeJson<
 					Record<string, { type?: unknown }>
 				>("/session/status");
+				this.assertRunStartReservation(reservation);
 				const status = statuses[payload.sessionId];
 				if (status?.type === "busy" || status?.type === "retry") {
-					this.respond(webview, {
-						type: "webview.error",
-						requestId,
-						ok: false,
-						error: "当前会话仍有任务在运行，消息未发送，请先返回该任务或等待它完成。",
-					});
-					return;
+					throw new Error("当前会话仍有任务在运行，消息未发送，请先返回该任务或等待它完成。");
 				}
-			} catch (error) {
-				this.respondError(
-					webview,
-					requestId,
-					error,
-					"发送前无法确认会话状态。",
-				);
-				return;
 			}
-		}
+			startedAt = Date.now();
+			const placeholderTitle = resolveNewSessionTitle(payload);
+			const recoveryTranscript: TranscriptMessage[] = [
+				{ created: startedAt, role: "user", parts: [{ type: "text", text: payload.message }] },
+				{ created: startedAt, role: "assistant", parts: [] },
+			];
 
-		const controller = new AbortController();
-		const startedAt = Date.now();
-		const placeholderTitle = resolveNewSessionTitle(payload);
-		const recoveryTranscript: TranscriptMessage[] = [
-			{
-				created: startedAt,
-				role: "user",
-				parts: [{ type: "text", text: payload.message }],
-			},
-			{
-				created: startedAt,
-				role: "assistant",
-				parts: [],
-			},
-		];
+			try {
+				await Promise.all([
+					this.workspaceState.update(SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_MODEL, payload.model),
+					this.workspaceState.update(SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_AGENT, payload.agent),
+				]);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				logWarn(`persist selection failed: ${message}`);
+				console.warn("[opencode-ui] persist selection failed:", message);
+			}
 
-		try {
-			await Promise.all([
-				this.workspaceState.update(
-					SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_MODEL,
-					payload.model,
-				),
-				this.workspaceState.update(
-					SidebarProvider.WORKSPACE_KEY_LAST_SELECTED_AGENT,
-					payload.agent,
-				),
-			]);
+			if (admission) await admission.verify();
+			this.assertRunStartReservation(reservation);
+			if (admission && vscode.workspace.isTrusted !== true) {
+				throw new Error("Workspace trust is required to run plans.");
+			}
+			if (planPathKey(this.getDefaultCwd() ?? "") !== planPathKey(cwd ?? "")) {
+				throw new Error("The workspace changed before task startup. Try again.");
+			}
+			if (this.resourceConfigurationMutationPending) {
+				throw new Error("Configuration file creation is in progress. Try again shortly.");
+			}
+			if (this.planMutationPending) throw new Error("Plan file creation is in progress. Try again shortly.");
+			this.currentRun = {
+				requestId, revision: 0, controller, startedAt,
+				promptText: payload.message, placeholderTitle,
+				startedNewSession: !payload.sessionId,
+				...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+				recoveryTranscript, recoveryAssistantIndex: 1, queue: [], initialPromptSubmitted: false,
+				...(admission ? { planExecution: {
+					id: admission.preparation.plan.id,
+					title: admission.preparation.plan.title,
+					path: admission.preparation.plan.path,
+					revision: admission.preparation.revision,
+					options: { ...admission.preparation.options },
+				} } : {}),
+			};
+			this.lastTerminalRun = undefined;
+			if (admission) {
+				this.recordPlanRun(admission.preparation.plan.id, {
+					requestId, startedAt, outcome: "running",
+					...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+				});
+				this.respond(webview, {
+					type: "plans.execute.response", requestId, ok: true,
+					payload: { planId: admission.preparation.plan.id, snapshot: this.getActiveRunSnapshot()! },
+				});
+			} else {
+				this.respond(webview, { type: "run.start.response", requestId, ok: true });
+			}
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			logWarn(`persist selection failed: ${message}`);
-			console.warn("[opencode-ui] persist selection failed:", message);
+			if (!reservation?.controller.signal.aborted && !this.disposed) {
+				this.respondError(webview, requestId, error, "Could not start the task.");
+			}
+			return;
+		} finally {
+			if (reservation && this.runStartReservation === reservation) this.runStartReservation = undefined;
 		}
-
-		this.currentRun = {
-			requestId,
-			revision: 0,
-			controller,
-			startedAt,
-			promptText: payload.message,
-			placeholderTitle,
-			startedNewSession: !payload.sessionId,
-			recoveryTranscript,
-			recoveryAssistantIndex: 1,
-			queue: [],
-			initialPromptSubmitted: false,
-		};
-		this.lastTerminalRun = undefined;
-
-		this.respond(webview, { type: "run.start.response", requestId, ok: true });
 
 		let watchdog: NodeJS.Timeout | undefined;
 		let inlineDiffRun: InlineDiffRun | undefined;
@@ -3256,25 +3631,22 @@ export class SidebarProvider
 		};
 
 		try {
-			const runtime = await ensureServeRunning(this.getDefaultCwd());
+			const runtime = await ensureServeRunning(cwd);
+			this.assertRunCanSend(requestId, controller.signal, cwd);
 			const sessionId = await this.ensureSessionForPrompt(payload);
-			if (this.currentRun?.requestId !== requestId) {
-				return;
-			}
+			this.assertRunCanSend(requestId, controller.signal, cwd);
 			this.invalidateSessionExportCache(sessionId);
 			this.currentRun.sessionId = sessionId;
 			this.respondRunEvent(webview, requestId, { type: "session", sessionId });
 			await this.prependSessionHistoryToCurrentRun(requestId, sessionId);
-			if (this.currentRun?.requestId !== requestId) {
-				return;
-			}
+			this.assertRunCanSend(requestId, controller.signal, cwd);
 			if (runtime.apiVersion === "v2" && !this.currentRun.messageBaselineIds) {
 				throw new Error("无法确认 OpenCode 会话历史，消息尚未发送，请重试。");
 			}
 			inlineDiffRun = this.inlineDiff.beginRun({
 				runId: requestId,
 				sessionId,
-				cwd: this.getDefaultCwd() ?? process.cwd(),
+				cwd: cwd ?? process.cwd(),
 				startedAt: Date.now(),
 				promptText: payload.message,
 			});
@@ -3342,6 +3714,7 @@ export class SidebarProvider
 					if (streamStart.type === "complete") {
 						completionResult = streamStart.result;
 					} else {
+						this.assertRunCanSend(requestId, controller.signal, cwd);
 						await this.sendPromptTurn(
 							sessionId,
 							turnPayload,
@@ -3912,11 +4285,20 @@ export class SidebarProvider
 		requestId: string,
 	): Promise<void> {
 		const run = this.currentRun;
-		const hadRun = Boolean(run);
+		const reservation = this.runStartReservation;
+		const hadRun = Boolean(run || reservation);
+		if (reservation) {
+			reservation.controller.abort();
+			this.runStartReservation = undefined;
+			this.respond(webview, {
+				type: "webview.error", requestId: reservation.requestId, ok: false,
+				error: "Task startup was cancelled.",
+			});
+		}
+		if (run) this.stopCurrentRun();
 		if (run?.sessionId) {
 			await this.abortServeSession(run.sessionId);
 		}
-		this.stopCurrentRun();
 		this.respond(webview, {
 			type: "run.stop.response",
 			requestId,
@@ -4061,6 +4443,7 @@ export class SidebarProvider
 			isCurrentRun &&
 			(event.type === "part" ||
 				event.type === "context.usage" ||
+				event.type === "message.usage" ||
 				event.type === "error")
 		) {
 			run.recoveryTranscript = applyRunEventToTranscript(
@@ -4070,6 +4453,11 @@ export class SidebarProvider
 			);
 		}
 		const revision = isCurrentRun ? ++run.revision : 0;
+		if (isCurrentRun && event.type === "session" && run.planExecution) {
+			this.recordPlanRun(run.planExecution.id, {
+				requestId, sessionId: event.sessionId, startedAt: run.startedAt, outcome: "running",
+			});
+		}
 		if (
 			isCurrentRun &&
 			(event.type === "done" ||
@@ -4124,6 +4512,15 @@ export class SidebarProvider
 						: "failed",
 			completedAt,
 		};
+		if (snapshot.planExecution) {
+			this.recordPlanRun(snapshot.planExecution.id, {
+				requestId: snapshot.requestId,
+				startedAt: snapshot.startedAt,
+				completedAt,
+				outcome: this.lastTerminalRun.outcome,
+				...(snapshot.sessionId ? { sessionId: snapshot.sessionId } : {}),
+			});
+		}
 	}
 
 	private async ensureSessionForPrompt(
@@ -4392,162 +4789,36 @@ export class SidebarProvider
 		sessionId: string,
 	): Promise<{ messageId: string; composerText: string } | null> {
 		const [cachedExport, sessionInfo] = await Promise.all([
-			this.getSessionExportData(sessionId),
+			this.sessionHistory.getExportData(sessionId),
 			this.getSessionInfoForRead(sessionId),
 		]);
-		const targets = collectUserTimelineTargetsFromItems(
-			this.getTimelineItemsFromSessionExport(cachedExport),
+		return this.sessionHistory.computeUndoPayload(
+			cachedExport,
+			sessionInfo.revert?.messageID,
 		);
-		if (targets.length === 0) {
-			return null;
-		}
-
-		const revertMessageId = sessionInfo.revert?.messageID;
-		if (
-			typeof revertMessageId !== "string" ||
-			revertMessageId.trim().length === 0
-		) {
-			const last = targets[targets.length - 1];
-			return last
-				? { messageId: last.messageId, composerText: last.text }
-				: null;
-		}
-
-		let fallback: { messageId: string; composerText: string } | null = null;
-		for (const target of targets) {
-			if (target.messageId < revertMessageId) {
-				fallback = { messageId: target.messageId, composerText: target.text };
-				continue;
-			}
-			break;
-		}
-		return fallback;
 	}
 
 	private async computeRevertPayload(
 		sessionId: string,
 		messageId: string,
 	): Promise<{ messageId: string; composerText: string }> {
-		const cachedExport = await this.getSessionExportData(sessionId);
-		const target = collectUserTimelineTargetsFromItems(
-			this.getTimelineItemsFromSessionExport(cachedExport),
-		).find((item) => item.messageId === messageId);
-		if (!target) {
-			throw new Error("The selected user message is no longer available in this session.");
-		}
-		return { messageId: target.messageId, composerText: target.text };
+		const cachedExport = await this.sessionHistory.getExportData(sessionId);
+		return this.sessionHistory.computeRevertPayload(cachedExport, messageId);
 	}
 
 	private async computeForkBoundaryMessageId(
 		sessionId: string,
 		messageId: string,
 	): Promise<string | undefined> {
-		const cachedExport = await this.getSessionExportData(sessionId);
-		const sourceIndex = cachedExport.data.messages.findIndex((message) => {
-			const info = isRecord(message.info) ? message.info : undefined;
-			return info?.id === messageId;
-		});
-		const source = cachedExport.data.messages[sourceIndex];
-		const info = source && isRecord(source.info) ? source.info : undefined;
-		if (info?.role !== "assistant") {
-			throw new Error("The selected assistant message is no longer available in this session.");
-		}
-
-		const finish = typeof info.finish === "string" ? info.finish.trim().toLowerCase() : "";
-		const hasText = source.parts.some((part) => {
-			if (!isRecord(part) || part.type !== "text") {
-				return false;
-			}
-			return typeof part.text === "string" && part.text.trim().length > 0;
-		});
-		if (!hasText || !finish || finish === "tool-calls" || finish === "unknown") {
-			throw new Error("Only a completed assistant response can be forked.");
-		}
-
-		for (const message of cachedExport.data.messages.slice(sourceIndex + 1)) {
-			const nextInfo = isRecord(message.info) ? message.info : undefined;
-			if (typeof nextInfo?.id === "string" && nextInfo.id.trim().length > 0) {
-				return nextInfo.id;
-			}
-		}
-
-		return undefined;
+		const cachedExport = await this.sessionHistory.getExportData(sessionId);
+		return this.sessionHistory.computeForkBoundaryMessageId(cachedExport, messageId);
 	}
 
 	private async computeRedoComposerText(
 		sessionId: string,
 	): Promise<string | undefined> {
-		const cachedExport = await this.getSessionExportData(sessionId);
-		const targets = collectUserTimelineTargetsFromItems(
-			this.getTimelineItemsFromSessionExport(cachedExport),
-		);
-		const last = targets[targets.length - 1];
-		return last?.text;
-	}
-
-	private async getSessionExportData(
-		sessionId: string,
-	): Promise<CachedSessionExport> {
-		const cached = this.sessionExportCache.get(sessionId);
-		if (cached && this.isSessionExportCacheFresh(cached)) {
-			return cached;
-		}
-
-		if (cached) {
-			this.sessionExportCache.delete(sessionId);
-		}
-
-		const inFlight = this.sessionExportInFlight.get(sessionId);
-		if (inFlight) {
-			return inFlight;
-		}
-
-		const task = (async (): Promise<CachedSessionExport> => {
-			const jsonText = await this.exportSessionWithFallback(sessionId);
-			const data = parseExportJson(coerceFirstJsonObject(jsonText));
-			const nextEntry: CachedSessionExport = {
-				loadedAt: Date.now(),
-				data,
-				hasAssistantText: hasAssistantTextInExportMessages(data.messages),
-				transcriptsByRevertKey: new Map(),
-			};
-
-			this.sessionExportCache.set(sessionId, nextEntry);
-			return nextEntry;
-		})();
-
-		this.sessionExportInFlight.set(sessionId, task);
-
-		try {
-			return await task;
-		} finally {
-			if (this.sessionExportInFlight.get(sessionId) === task) {
-				this.sessionExportInFlight.delete(sessionId);
-			}
-		}
-	}
-
-	private getTranscriptFromSessionExport(
-		cachedExport: CachedSessionExport,
-		sessionInfo: SessionInfoResponse,
-	): ReturnType<typeof exportToTranscript> {
-		const revertKey = `${sessionInfo.revert?.messageID ?? ""}:${sessionInfo.revert?.partID ?? ""}`;
-		const cachedTranscript = cachedExport.transcriptsByRevertKey.get(revertKey);
-		if (cachedTranscript) {
-			return cachedTranscript;
-		}
-
-		const visibleMessages = applyRevertToExportMessages(
-			cachedExport.data.messages,
-			sessionInfo.revert ?? undefined,
-		);
-		const transcript = exportToTranscript({
-			...cachedExport.data,
-			messages: visibleMessages,
-		});
-
-		cachedExport.transcriptsByRevertKey.set(revertKey, transcript);
-		return transcript;
+		const cachedExport = await this.sessionHistory.getExportData(sessionId);
+		return this.sessionHistory.computeRedoComposerText(cachedExport);
 	}
 
 	private async exportSessionWithFallback(sessionId: string): Promise<string> {
@@ -4574,31 +4845,6 @@ export class SidebarProvider
 		return exportSessionToJsonText(sessionId, {
 			timeoutMs: 120_000,
 		});
-	}
-
-	private async getSessionSearchMessages(
-		session: SessionListItem,
-		signal: AbortSignal,
-	): Promise<CachedSessionSearchMessages> {
-		const cached = this.sessionSearchMessageCache.get(session.id);
-		if (cached?.updated === session.updated) {
-			return cached;
-		}
-		if (cached) {
-			this.sessionSearchMessageCache.delete(session.id);
-		}
-
-		const rawMessages = await this.getSessionMessagesForRead(session.id, signal);
-		const records = parseSessionMessageRecords(rawMessages);
-		const value: CachedSessionSearchMessages = {
-			updated: session.updated,
-			records,
-			transcript: exportToTranscript({ info: undefined, messages: records }),
-		};
-		if (!signal.aborted) {
-			this.sessionSearchMessageCache.set(session.id, value);
-		}
-		return value;
 	}
 
 	private async getSessionMessagesForRead(
@@ -4670,31 +4916,12 @@ export class SidebarProvider
 		);
 	}
 
-	private getTimelineItemsFromSessionExport(
-		cachedExport: CachedSessionExport,
-	): ReturnType<typeof buildTimelineItems> {
-		if (!cachedExport.timelineItems) {
-			cachedExport.timelineItems = buildTimelineItems(cachedExport.data);
-		}
-		return cachedExport.timelineItems;
-	}
-
-	private isSessionExportCacheFresh(
-		cachedExport: CachedSessionExport,
-	): boolean {
-		const ttlMs = cachedExport.hasAssistantText
-			? SESSION_EXPORT_CACHE_TTL_MS
-			: EMPTY_SESSION_EXPORT_CACHE_TTL_MS;
-		return Date.now() - cachedExport.loadedAt < ttlMs;
-	}
-
 	private invalidateSessionExportCache(sessionId: string | undefined): void {
 		if (!sessionId) {
 			return;
 		}
-		this.sessionExportCache.delete(sessionId);
-		this.sessionExportInFlight.delete(sessionId);
-		this.sessionSearchMessageCache.delete(sessionId);
+		this.sessionHistory.invalidate(sessionId);
+		this.sessionSearch.invalidateSession(sessionId);
 	}
 
 	private async getModelsPayload(
@@ -4924,884 +5151,5 @@ export class SidebarProvider
 </body>
 </html>`;
 		}
-	}
-}
-
-function createInactiveInlineDiffController(): InlineDiffController {
-	const snapshot: InlineDiffSnapshot = {
-		revision: 0,
-		activeRun: false,
-		files: [],
-	};
-	return {
-		onDidChange: () => ({ dispose: () => undefined }),
-		beginRun: () => ({
-			observe: () => undefined,
-			finish: async () => undefined,
-		}),
-		open: async () => ({
-			ok: false,
-			code: "REVIEW_UNAVAILABLE",
-			message: "Inline Diff is not active in this host.",
-			snapshot,
-		}),
-		resolve: async () => ({
-			ok: false,
-			code: "REVIEW_UNAVAILABLE",
-			message: "Inline Diff is not active in this host.",
-			snapshot,
-		}),
-		dismiss: () => undefined,
-		invalidateAll: () => undefined,
-		getSnapshot: () => snapshot,
-		dispose: () => undefined,
-	};
-}
-
-type SessionInfoResponse = {
-	id?: string;
-	title?: string;
-	time?: {
-		created?: number;
-		updated?: number;
-	};
-	revert?: {
-		messageID?: string;
-		partID?: string;
-	} | null;
-};
-
-type ExportMessageRecord = { info: unknown; parts: unknown[] };
-
-type ParsedSessionExport = ReturnType<typeof parseExportJson>;
-
-type TimelineItem = ReturnType<typeof buildTimelineItems>[number];
-
-type CachedSessionExport = {
-	loadedAt: number;
-	data: ParsedSessionExport;
-	hasAssistantText: boolean;
-	timelineItems?: TimelineItem[];
-	transcriptsByRevertKey: Map<string, ReturnType<typeof exportToTranscript>>;
-};
-
-type CachedSessionSearchMessages = {
-	updated: string;
-	records: ExportMessageRecord[];
-	transcript: TranscriptMessage[];
-};
-
-type CachedModelsPayload = {
-	loadedAt: number;
-	models: CachedModelEntry[];
-};
-
-type CachedModelEntry = {
-	name: string;
-	providerID: string;
-	variants?: string[];
-	supportsThinking?: boolean;
-	contextWindow?: number;
-};
-
-export function summarizeSessionTitle(message: string): string {
-	const normalized = normalizeTitleSource(message);
-	if (!normalized) {
-		return "New Session";
-	}
-
-	const withoutCommand = normalized.replace(/^\/\S+\s+/, "").trim();
-	const cleaned = stripTitleNoise(withoutCommand || normalized);
-	const sentence = cleaned.split(/[.!?。！？]/u)[0]?.trim() || cleaned;
-	const maxLength = hasCjk(sentence) ? 18 : 36;
-	const clipped = clipTitle(sentence, maxLength);
-
-	return clipped || "New Session";
-}
-
-function resolveNewSessionTitle(payload: {
-	message: string;
-	title?: string;
-}): string {
-	const explicitTitle =
-		typeof payload.title === "string" ? payload.title.trim() : "";
-	if (explicitTitle && explicitTitle !== "New Session") {
-		return explicitTitle;
-	}
-	return summarizeSessionTitle(payload.message);
-}
-
-function normalizeTitleSource(message: string): string {
-	return message.replace(/\s+/g, " ").trim();
-}
-
-function stripTitleNoise(message: string): string {
-	return message
-		.replace(
-			/^(?:请帮我|帮我|请你|请|麻烦你|麻烦|我想让你|我需要你|需要你)\s*/u,
-			"",
-		)
-		.replace(/^(?:please\s+)?(?:help me\s+(?:to\s+)?)?/iu, "")
-		.replace(/^[#>*\-\d.()\[\]\s]+/u, "")
-		.trim();
-}
-
-function hasCjk(value: string): boolean {
-	return /[\u3400-\u9fff\uf900-\ufaff]/u.test(value);
-}
-
-function clipTitle(value: string, maxLength: number): string {
-	const chars = [...value];
-	if (chars.length <= maxLength) {
-		return value;
-	}
-
-	const clipped = chars
-		.slice(0, maxLength)
-		.join("")
-		.replace(/[\s,.;:!?，。；：！？、-]+$/u, "")
-		.trim();
-
-	if (hasCjk(clipped)) {
-		return clipped.replace(/\s+[A-Za-z0-9_-]+$/u, "").trim();
-	}
-
-	return clipped;
-}
-
-function applyRevertToExportMessages(
-	messages: Array<{ info: unknown; parts: unknown[] }>,
-	revert: { messageID?: string; partID?: string } | undefined,
-) {
-	const revertMessageId =
-		typeof revert?.messageID === "string" ? revert.messageID : undefined;
-	if (!revertMessageId) {
-		return messages;
-	}
-
-	const revertPartId =
-		typeof revert?.partID === "string" ? revert.partID : undefined;
-	const next: Array<{ info: unknown; parts: unknown[] }> = [];
-
-	for (const message of messages) {
-		const info = isRecord(message.info) ? message.info : undefined;
-		const messageId = typeof info?.id === "string" ? info.id : undefined;
-		if (!messageId) {
-			next.push(message);
-			continue;
-		}
-
-		if (messageId < revertMessageId) {
-			next.push(message);
-			continue;
-		}
-
-		if (messageId > revertMessageId) {
-			break;
-		}
-
-		if (!revertPartId) {
-			break;
-		}
-
-		const keptParts: unknown[] = [];
-		for (const part of message.parts) {
-			const partRecord = isRecord(part) ? part : undefined;
-			const partId =
-				typeof partRecord?.id === "string" ? partRecord.id : undefined;
-			if (partId === revertPartId) {
-				break;
-			}
-			keptParts.push(part);
-		}
-
-		next.push({
-			info: message.info,
-			parts: keptParts,
-		});
-		break;
-	}
-
-	return next;
-}
-
-function parseSessionMessageRecords(value: unknown): ExportMessageRecord[] {
-	if (!Array.isArray(value)) {
-		throw new Error("OpenCode session messages must be an array.");
-	}
-
-	return value.map((message, index) => {
-		if (!isRecord(message) || !Array.isArray(message.parts)) {
-			throw new Error(`OpenCode session messages[${String(index)}] must include a parts array.`);
-		}
-		return { info: message.info, parts: message.parts };
-	});
-}
-
-function readSessionListItem(value: unknown): SessionListItem[] {
-	if (!isRecord(value)) {
-		return [];
-	}
-	if (
-		typeof value.id !== "string" ||
-		typeof value.title !== "string" ||
-		typeof value.updated !== "string" ||
-		typeof value.created !== "string" ||
-		typeof value.projectId !== "string" ||
-		typeof value.directory !== "string"
-	) {
-		return [];
-	}
-	if (typeof value.parentID === "string" && value.parentID.length > 0) {
-		return [];
-	}
-	return [
-		{
-			id: value.id,
-			title: value.title,
-			updated: value.updated,
-			created: value.created,
-			projectId: value.projectId,
-			directory: value.directory,
-		},
-	];
-}
-
-function readCachedModelEntry(value: unknown): CachedModelEntry[] {
-	if (!isRecord(value)) {
-		return [];
-	}
-	if (
-		typeof value.name !== "string" ||
-		typeof value.providerID !== "string" ||
-		value.providerID.trim().length === 0
-	) {
-		return [];
-	}
-	const variants = Array.isArray(value.variants)
-		? value.variants.filter(
-				(item): item is string => typeof item === "string",
-			)
-		: undefined;
-	return [
-		{
-			name: value.name,
-			providerID: value.providerID,
-			...(variants && variants.length > 0 ? { variants } : {}),
-			...(value.supportsThinking === true
-				? { supportsThinking: true }
-				: {}),
-			...(typeof value.contextWindow === "number" &&
-			Number.isFinite(value.contextWindow)
-				? { contextWindow: value.contextWindow }
-				: {}),
-		},
-	];
-}
-
-function readCachedModelEntries(value: unknown): CachedModelEntry[] {
-	return Array.isArray(value) ? value.flatMap(readCachedModelEntry) : [];
-}
-
-function buildTimelineItems(payload: {
-	messages: Array<{ info: unknown; parts: unknown[] }>;
-}) {
-	const items: Array<{
-		messageId: string;
-		created: number;
-		text: string;
-		assistantText: string;
-		toolCount: number;
-		reasoningCount: number;
-		stepCount: number;
-	}> = [];
-
-	let pendingUser: { messageId: string; created: number; text: string } | null =
-		null;
-
-	for (const message of payload.messages) {
-		const info = isRecord(message.info) ? message.info : undefined;
-		const role = typeof info?.role === "string" ? info.role : undefined;
-		const messageId = typeof info?.id === "string" ? info.id : undefined;
-		const created = getCreatedTime(info);
-
-		if (role === "user" && messageId) {
-			pendingUser = {
-				messageId,
-				created,
-				text: extractUserText(message.parts),
-			};
-			continue;
-		}
-
-		if (role === "assistant" && pendingUser) {
-			items.push({
-				messageId: pendingUser.messageId,
-				created: pendingUser.created,
-				text: pendingUser.text,
-				assistantText: extractAssistantText(message.parts),
-				toolCount: countPartsByType(message.parts, "tool"),
-				reasoningCount: countPartsByType(message.parts, "reasoning"),
-				stepCount: countStepParts(message.parts),
-			});
-			pendingUser = null;
-		}
-	}
-
-	if (pendingUser) {
-		items.push({
-			messageId: pendingUser.messageId,
-			created: pendingUser.created,
-			text: pendingUser.text,
-			assistantText: "",
-			toolCount: 0,
-			reasoningCount: 0,
-			stepCount: 0,
-		});
-	}
-
-	return items;
-}
-
-function collectUserTimelineTargetsFromItems(items: TimelineItem[]) {
-	return items
-		.filter((item) => item.messageId.trim().length > 0)
-		.map((item) => ({
-			messageId: item.messageId,
-			text: item.text,
-		}));
-}
-
-function hasAssistantTextInExportMessages(
-	messages: ExportMessageRecord[],
-): boolean {
-	for (const message of messages) {
-		const info = isRecord(message.info) ? message.info : undefined;
-		if (info?.role !== "assistant") {
-			continue;
-		}
-		if (extractAssistantText(message.parts).length > 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-function extractUserText(parts: unknown[]): string {
-	const chunks: string[] = [];
-	for (const part of parts) {
-		if (!isRecord(part)) {
-			continue;
-		}
-		if (part.type === "text" && typeof part.text === "string") {
-			const text = part.synthetic === true ? "" : part.text.trim();
-			if (text) {
-				chunks.push(text);
-			}
-		}
-	}
-	return chunks.join("\n\n").trim();
-}
-
-function extractAssistantText(parts: unknown[]): string {
-	const chunks: string[] = [];
-	for (const part of parts) {
-		if (!isRecord(part)) {
-			continue;
-		}
-		if (part.type === "text" && typeof part.text === "string") {
-			const text = part.text.trim();
-			if (text) {
-				chunks.push(text);
-			}
-		}
-	}
-	return chunks.join("\n\n").trim();
-}
-
-function countPartsByType(parts: unknown[], type: string): number {
-	let count = 0;
-	for (const part of parts) {
-		if (isRecord(part) && part.type === type) {
-			count += 1;
-		}
-	}
-	return count;
-}
-
-function countStepParts(parts: unknown[]): number {
-	let count = 0;
-	for (const part of parts) {
-		if (!isRecord(part)) {
-			continue;
-		}
-		if (part.type === "step-start" || part.type === "step-finish") {
-			count += 1;
-		}
-	}
-	return count;
-}
-
-function getCreatedTime(info: Record<string, unknown> | undefined): number {
-	const time = isRecord(info?.time) ? info.time : undefined;
-	return typeof time?.created === "number" ? time.created : 0;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
-}
-
-function splitModel(
-	model: string,
-): { providerID: string; modelID: string } | undefined {
-	const slash = model.indexOf("/");
-	if (slash <= 0 || slash >= model.length - 1) {
-		return undefined;
-	}
-	return {
-		providerID: model.slice(0, slash),
-		modelID: model.slice(slash + 1),
-	};
-}
-
-function hasModelThinkingCapability(json: unknown): boolean {
-	if (!isRecord(json) || !isRecord(json.capabilities)) {
-		return false;
-	}
-
-	return json.capabilities.reasoning === true;
-}
-
-function normalizeComposerCommands(value: unknown): ComposerCommandSummary[] {
-	if (!Array.isArray(value)) {
-		return [];
-	}
-
-	return value.flatMap((entry): ComposerCommandSummary[] => {
-		if (!isRecord(entry) || typeof entry.name !== "string") {
-			return [];
-		}
-		const name = entry.name.replace(/^\/+/, "").trim();
-		if (!name) {
-			return [];
-		}
-		const source = ["command", "mcp", "skill"].includes(String(entry.source))
-			? (entry.source as ComposerCommandSummary["source"])
-			: undefined;
-		return [
-			{
-				name,
-				description:
-					typeof entry.description === "string"
-						? entry.description.trim() || undefined
-						: undefined,
-				source,
-				hints: Array.isArray(entry.hints)
-					? entry.hints.filter(
-							(hint): hint is string => typeof hint === "string",
-						)
-					: [],
-			},
-		];
-	});
-}
-
-function normalizeComposerSkills(value: unknown): ComposerSkillSummary[] {
-	if (!Array.isArray(value)) {
-		return [];
-	}
-
-	return value.flatMap((entry): ComposerSkillSummary[] => {
-		if (!isRecord(entry) || typeof entry.name !== "string") {
-			return [];
-		}
-		const name = entry.name.trim();
-		if (!name) {
-			return [];
-		}
-		return [
-			{
-				name,
-				description:
-					typeof entry.description === "string"
-						? entry.description.trim() || undefined
-						: undefined,
-			},
-		];
-	});
-}
-
-function normalizeComposerMcpServers(
-	value: unknown,
-): ComposerMcpServerSummary[] {
-	if (!isRecord(value)) {
-		return [];
-	}
-
-	return Object.entries(value).map(([name, entry]) => {
-		const record = isRecord(entry) ? entry : undefined;
-		const status =
-			(typeof record?.status === "string" && record.status) ||
-			(typeof record?.type === "string" && record.type) ||
-			(typeof entry === "string" && entry) ||
-			"unknown";
-		const normalizedStatus = status.trim().toLowerCase();
-		const error =
-			typeof record?.error === "string"
-				? record.error.trim() || undefined
-				: undefined;
-		return {
-			name,
-			status,
-			enabled: ["connected", "ready", "active"].includes(normalizedStatus),
-			...(error ? { error } : {}),
-		};
-	});
-}
-
-function uniqueWorkspaceResources(
-	resources: WorkspaceResourceSummary[],
-): WorkspaceResourceSummary[] {
-	const seen = new Set<string>();
-	return resources.filter((resource) => {
-		const key = `${resource.kind}:${resource.absolutePath}`;
-		if (seen.has(key)) {
-			return false;
-		}
-		seen.add(key);
-		return true;
-	});
-}
-
-function scoreWorkspaceResource(
-	resource: WorkspaceResourceSummary,
-	query: string,
-): number {
-	const normalizedQuery = query.trim().replace(/\\/g, "/").toLowerCase();
-	const candidate = resource.path.toLowerCase();
-	const basename = candidate.replace(/\/$/, "").split("/").pop() ?? candidate;
-	if (!normalizedQuery) {
-		return resource.kind === "folder" ? 10 : 20;
-	}
-	if (candidate === normalizedQuery || basename === normalizedQuery) {
-		return 0;
-	}
-	if (basename.startsWith(normalizedQuery)) {
-		return 10 + basename.length / 1000;
-	}
-	if (candidate.startsWith(normalizedQuery)) {
-		return 20 + candidate.length / 1000;
-	}
-	const includesAt = candidate.indexOf(normalizedQuery);
-	if (includesAt >= 0) {
-		return 30 + includesAt + candidate.length / 1000;
-	}
-
-	let queryIndex = 0;
-	for (const character of candidate) {
-		if (character === normalizedQuery[queryIndex]) {
-			queryIndex += 1;
-			if (queryIndex === normalizedQuery.length) {
-				return 50 + candidate.length / 1000;
-			}
-		}
-	}
-	return Number.POSITIVE_INFINITY;
-}
-
-function isBareWorkspaceFilename(value: string): boolean {
-	return value.length > 0
-		&& !/[\\/]/.test(value)
-		&& !path.isAbsolute(value)
-		&& !path.win32.isAbsolute(value)
-		&& !path.posix.isAbsolute(value);
-}
-
-function escapeGlobSegment(value: string): string {
-	return value.replace(/[*?\[\]{}]/g, (character) => {
-		if (character === "[") {
-			return "[[]";
-		}
-		if (character === "]") {
-			return "[]]";
-		}
-		return `[${character}]`;
-	});
-}
-
-export function buildWorkspaceSearchGlobs(query: string): string[] {
-	const literal = query
-		.trim()
-		.replace(/\\/g, "/")
-		.replace(/[*?\[\]{}]/g, "")
-		.replace(/^\/+|\/+$/g, "");
-	if (!literal) {
-		return ["**/*"];
-	}
-
-	return [
-		"**/*",
-		`**/*${literal}*`,
-		`**/*${literal}*/**/*`,
-	];
-}
-
-function uniqueProviderIds(providerIds: Iterable<string>): string[] {
-	const seen = new Set<string>();
-	const ordered: string[] = [];
-
-	for (const providerID of providerIds) {
-		const normalized = providerID.trim();
-		if (!normalized || seen.has(normalized)) {
-			continue;
-		}
-		seen.add(normalized);
-		ordered.push(normalized);
-	}
-
-	return ordered;
-}
-
-function resolveOpencodeConfigPath(
-	env: NodeJS.ProcessEnv = process.env,
-): string {
-	const configured = env.OPENCODE_CONFIG?.trim();
-	if (configured) {
-		return configured;
-	}
-
-	const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
-	if (xdgConfigHome) {
-		return path.join(xdgConfigHome, "opencode", "opencode.json");
-	}
-
-	return path.join(homedir(), ".config", "opencode", "opencode.json");
-}
-
-function isSessionNotFoundError(error: unknown): boolean {
-	if (!(error instanceof Error)) {
-		return false;
-	}
-
-	const message = error.message.toLowerCase();
-	return (
-		message.includes("session not found") || message.includes("notfounderror")
-	);
-}
-
-export function buildPromptParts(
-	message: string,
-	files?: string[],
-	hostKind: HostKind = "wsl",
-) {
-	const parts: Array<Record<string, unknown>> = [];
-	for (const filePath of files ?? []) {
-		const absolutePath = normalizePromptFilePath(filePath, hostKind);
-		parts.push({
-			type: "file",
-			url: buildPromptFileUrl(absolutePath, hostKind),
-			filename: getPromptFileName(absolutePath, hostKind),
-			mime: inferPromptFileMime(absolutePath),
-		});
-	}
-	parts.push({ type: "text", text: message });
-	return parts;
-}
-
-export function normalizePromptFilePath(
-	filePath: string,
-	hostKind: HostKind = "wsl",
-): string {
-	const trimmed = filePath.trim();
-	if (!trimmed) {
-		throw new Error("文件路径为空。");
-	}
-
-	if (hostKind === "local-windows") {
-		return path.win32.resolve(trimmed);
-	}
-
-	const wslMatch = /^\\\\wsl(?:\.localhost|\$)\\[^\\]+\\(.+)$/i.exec(trimmed);
-	if (hostKind === "wsl" && wslMatch?.[1]) {
-		return `/${wslMatch[1].replace(/\\/g, "/")}`;
-	}
-
-	if (isWindowsDrivePath(trimmed) || isWindowsUncPath(trimmed)) {
-		throw new Error(
-			"当前宿主无法直接读取 Windows 路径，请选择该宿主文件系统内的文件。",
-		);
-	}
-
-	return path.posix.resolve(trimmed);
-}
-
-function buildPromptFileUrl(filePath: string, hostKind: HostKind): string {
-	if (hostKind === "local-windows") {
-		return windowsPathToFileUrl(filePath);
-	}
-
-	return posixPathToFileUrl(filePath);
-}
-
-function getPromptFileName(filePath: string, hostKind: HostKind): string {
-	return hostKind === "local-windows"
-		? path.win32.basename(filePath)
-		: path.posix.basename(filePath);
-}
-
-function windowsPathToFileUrl(filePath: string): string {
-	const normalized = path.win32.resolve(filePath);
-	const uncMatch = /^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$/u.exec(normalized);
-	if (uncMatch) {
-		const [, server, share, rest] = uncMatch;
-		const segments = [
-			share,
-			...(rest ? rest.split(/\\+/u).filter(Boolean) : []),
-		].map(encodeURIComponent);
-		return `file://${encodeURIComponent(server)}/${segments.join("/")}`;
-	}
-
-	const driveMatch = /^([A-Za-z]):\\?(.*)$/u.exec(normalized);
-	if (driveMatch) {
-		const [, drive, rest] = driveMatch;
-		const segments = rest.split(/\\+/u).filter(Boolean).map(encodeURIComponent);
-		return `file:///${drive.toUpperCase()}:/${segments.join("/")}`;
-	}
-
-	return pathToFileURL(normalized).toString();
-}
-
-function posixPathToFileUrl(filePath: string): string {
-	const normalized = path.posix.resolve(filePath);
-	const segments = normalized.split("/").map(encodeURIComponent);
-	return `file://${segments.join("/")}`;
-}
-
-function isWindowsDrivePath(filePath: string): boolean {
-	return /^[A-Za-z]:[\\/]/u.test(filePath);
-}
-
-function isWindowsUncPath(filePath: string): boolean {
-	return /^\\\\/u.test(filePath);
-}
-
-function decodeTempfileImage(bytesBase64: string): Buffer {
-	const normalized = bytesBase64.replace(/\s+/g, "");
-	if (normalized.length === 0) {
-		throw new Error("图片内容为空。");
-	}
-	if (normalized.length > TEMPFILE_MAX_BASE64_CHARS) {
-		throw new Error(
-			`图片过大，最大支持 ${String(Math.floor(TEMPFILE_MAX_BYTES / 1024 / 1024))}MB。`,
-		);
-	}
-	if (
-		!/^[A-Za-z0-9+/]+={0,2}$/.test(normalized) ||
-		normalized.length % 4 === 1
-	) {
-		throw new Error("图片内容不是有效的 base64。");
-	}
-
-	const bytes = Buffer.from(normalized, "base64");
-	if (bytes.length === 0) {
-		throw new Error("图片内容为空。");
-	}
-	if (bytes.length > TEMPFILE_MAX_BYTES) {
-		throw new Error(
-			`图片过大，最大支持 ${String(Math.floor(TEMPFILE_MAX_BYTES / 1024 / 1024))}MB。`,
-		);
-	}
-	return bytes;
-}
-
-export function detectImageMimeType(bytes: Buffer): string | null {
-	if (
-		bytes.length >= 8 &&
-		bytes
-			.subarray(0, 8)
-			.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-	) {
-		return "image/png";
-	}
-	if (
-		bytes.length >= 3 &&
-		bytes[0] === 0xff &&
-		bytes[1] === 0xd8 &&
-		bytes[2] === 0xff
-	) {
-		return "image/jpeg";
-	}
-	if (
-		bytes.length >= 6 &&
-		(bytes.subarray(0, 6).toString("ascii") === "GIF87a" ||
-			bytes.subarray(0, 6).toString("ascii") === "GIF89a")
-	) {
-		return "image/gif";
-	}
-	if (
-		bytes.length >= 12 &&
-		bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
-		bytes.subarray(8, 12).toString("ascii") === "WEBP"
-	) {
-		return "image/webp";
-	}
-	return null;
-}
-
-function isCompatibleImageMime(
-	declaredMime: string | undefined,
-	detectedMime: string,
-): boolean {
-	if (!declaredMime || declaredMime.trim().length === 0) {
-		return true;
-	}
-	const normalized = declaredMime.trim().toLowerCase();
-	if (normalized === detectedMime) {
-		return true;
-	}
-	return normalized === "image/jpg" && detectedMime === "image/jpeg";
-}
-
-function sanitizeTempfileName(fileName: string, mimeType: string): string {
-	const extension = extensionForImageMime(mimeType);
-	const rawBaseName = path.basename(fileName || `pasted-image${extension}`);
-	const withoutExtension = rawBaseName.replace(/\.[^.]*$/u, "");
-	const safeStem =
-		withoutExtension
-			.replace(/[^A-Za-z0-9._-]+/g, "-")
-			.replace(/^[.-]+/g, "")
-			.slice(0, 80) || "pasted-image";
-	return `${safeStem}${extension}`;
-}
-
-function extensionForImageMime(mimeType: string): string {
-	switch (mimeType) {
-		case "image/png":
-			return ".png";
-		case "image/jpeg":
-			return ".jpg";
-		case "image/gif":
-			return ".gif";
-		case "image/webp":
-			return ".webp";
-		default:
-			return ".bin";
-	}
-}
-
-function inferPromptFileMime(filePath: string): string {
-	const ext = path.extname(filePath).toLowerCase();
-	switch (ext) {
-		case ".png":
-			return "image/png";
-		case ".jpg":
-		case ".jpeg":
-			return "image/jpeg";
-		case ".gif":
-			return "image/gif";
-		case ".webp":
-			return "image/webp";
-		default:
-			return "text/plain";
 	}
 }

@@ -1,0 +1,245 @@
+.overlay.usage-dialog__overlay {
+  z-index: 130;
+}
+
+.dialog.usage-dialog {
+  top: 50%;
+  width: min(26rem, calc(100vw - 1.5rem));
+  max-height: min(36rem, calc(100vh - 1.5rem));
+  min-width: 0;
+  transform: translate(-50%, -50%);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.usage-dialog__heading {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  color: var(--ui-text);
+}
+
+.usage-dialog__heading > svg {
+  flex: 0 0 15px;
+  color: var(--ui-text-muted);
+}
+
+.usage-dialog__heading h2 {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+
+.usage-dialog__close {
+  display: grid;
+  place-items: center;
+  width: 1.8rem;
+  height: 1.8rem;
+  flex: 0 0 1.8rem;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ui-text-muted);
+  cursor: pointer;
+}
+
+.usage-dialog__close:hover,
+.usage-dialog__close:focus-visible {
+  background: var(--ui-button-hover-bg);
+  color: var(--ui-text);
+}
+
+.usage-dialog button:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+
+.usage-dialog__body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.usage-dialog__context {
+  padding: 0.7rem 0.75rem 0.75rem;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+
+.usage-dialog__context h3 {
+  margin: 0 0 0.28rem;
+  color: var(--ui-text-muted);
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.usage-dialog__contextMetrics,
+.usage-dialog__metrics {
+  margin: 0;
+  padding: 0;
+}
+
+.usage-dialog__metric {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 0.65rem;
+  padding: 0.5rem 0;
+  font-size: 0.77rem;
+  line-height: 1.4;
+}
+
+.usage-dialog__metric--model {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.usage-dialog__metric dt {
+  min-width: 0;
+  color: var(--ui-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.usage-dialog__metric dd {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.15rem;
+  min-width: 0;
+  margin: 0;
+  color: var(--ui-text);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.usage-dialog__number {
+  max-width: 100%;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.usage-dialog__number.is-partial {
+  color: var(--ui-amber);
+}
+
+.usage-dialog__number.is-unknown {
+  color: var(--ui-text-muted);
+}
+
+.usage-dialog__coverage {
+  color: var(--ui-text-muted);
+  font-size: 0.67rem;
+  line-height: 1.35;
+}
+
+.usage-dialog__srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.usage-dialog__progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.55rem;
+  margin-top: 0.28rem;
+  color: var(--ui-text-muted);
+  font-size: 0.68rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-dialog__progress progress {
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  height: 6px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--ui-button-bg);
+  color: var(--ui-accent);
+}
+
+.usage-dialog__progress progress::-webkit-progress-bar {
+  border-radius: 3px;
+  background: var(--ui-button-bg);
+}
+
+.usage-dialog__progress progress::-webkit-progress-value {
+  border-radius: 3px;
+  background: var(--ui-accent);
+}
+
+.usage-dialog__progress progress::-moz-progress-bar {
+  border-radius: 3px;
+  background: var(--ui-accent);
+}
+
+.usage-dialog__progress.is-high progress::-webkit-progress-value {
+  background: var(--ui-amber);
+}
+
+.usage-dialog__progress.is-high progress::-moz-progress-bar {
+  background: var(--ui-amber);
+}
+
+.usage-dialog__tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.2rem;
+  margin: 0.65rem 0.75rem 0.25rem;
+  padding: 0.2rem;
+  border-radius: 6px;
+  background: var(--ui-button-bg);
+}
+
+.usage-dialog__tabs button {
+  width: 100%;
+  min-width: 0;
+  min-height: 1.8rem;
+  padding: 0.25rem 0.4rem;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ui-text-muted);
+  font: inherit;
+  font-size: 0.75rem;
+  text-align: center;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.usage-dialog__tabs button[aria-selected='true'] {
+  background: var(--ui-surface-raised);
+  color: var(--ui-text);
+  box-shadow: var(--ui-shadow);
+}
+
+.usage-dialog__tabs button:hover:not([aria-selected='true']) {
+  color: var(--ui-text);
+}
+
+.usage-dialog__panel {
+  padding: 0.25rem 0.75rem 0.75rem;
+}
+
+.usage-dialog__entries {
+  margin: 0 0 0.25rem;
+  color: var(--ui-text-muted);
+  font-size: 0.68rem;
+  line-height: 1.4;
+}
+
+.usage-dialog__metrics .usage-dialog__metric + .usage-dialog__metric {
+  border-top: 1px solid var(--ui-border-subtle);
+}

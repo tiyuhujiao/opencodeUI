@@ -4,11 +4,17 @@ import { describe, expect, it } from 'vitest';
 import { extractSubtaskSessionId } from '../webview-ui/src/components/Transcript';
 
 const root = process.cwd();
+const source = [
+  readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/TranscriptMessageRow.tsx'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/TranscriptRunBlock.tsx'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/transcript/transcriptPresentation.ts'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/transcript/TranscriptContent.tsx'), 'utf8'),
+  readFileSync(join(root, 'webview-ui/src/components/transcript/ActivityContent.tsx'), 'utf8')
+].join('\n');
 
 describe('subtask progress panel', () => {
   it('keeps task metadata after tool compression so subtasks render as their own panel', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
-
     expect(source).toContain('const entries = pendingTools.map(createToolGroupEntry)');
     expect(source).toContain("toolName: part.toolName");
     expect(source).toContain('title: getToolTitle(part.toolName, state)');
@@ -25,8 +31,6 @@ describe('subtask progress panel', () => {
   });
 
   it('deduplicates task status updates before rendering counts', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
-
     expect(source).toContain('const displayItems = mergeToolGroupEntries(items)');
     expect(source).toContain('const indexedTasks = displayItems');
     expect(source).toContain('function mergeToolGroupEntries(items: ToolGroupEntry[]): ToolGroupEntry[]');
@@ -36,8 +40,6 @@ describe('subtask progress panel', () => {
   });
 
   it('navigates tasks with child session IDs and keeps legacy inline details as a fallback', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
-
     expect(source).toContain('const activeTaskKey = getActiveTaskKey(indexedTasks)');
     expect(source).toContain('const [openTaskKeys, setOpenTaskKeys] = useState<Set<string>>');
     expect(source).toContain('if (item.sessionId && onOpenSubtask)');
@@ -58,8 +60,6 @@ describe('subtask progress panel', () => {
   });
 
   it('keeps subtask toggles independent and pauses forced autoscroll after user expansion', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
-
     expect(source).toContain('const autoScrollPausedRef = useRef(false)');
     expect(source).toContain('const scrollLockRef = useRef<{ top: number; until: number } | null>(null)');
     expect(source).toContain('const pauseAutoScrollForUserAction = useCallback(() => {');
@@ -77,8 +77,6 @@ describe('subtask progress panel', () => {
   });
 
   it('does not classify ordinary tool output as a subtask error', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
-
     expect(source).toContain('function pickToolErrorText(value: Record<string, unknown> | null, options: { includeOutput?: boolean } = {})');
     expect(source).toContain('options.includeOutput ? [value.error, value.message, value.stderr, value.output] : [value.error, value.message, value.stderr]');
     expect(source).toContain('pickToolErrorText(raw as Record<string, unknown>, { includeOutput: true })');

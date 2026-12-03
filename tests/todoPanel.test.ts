@@ -8,7 +8,7 @@ describe('composer todo panel', () => {
   it('derives the latest todo state from transcript and renders it above the textarea', () => {
     const source = readFileSync(join(root, 'webview-ui/src/App.tsx'), 'utf8');
 
-    expect(source).toContain('function TodoPanel');
+    expect(source).toContain("import { TodoPanel } from './components/TodoPanel'");
     expect(source).toContain('extractLatestTodosFromTranscript(transcript)');
     expect(source).toContain('const activeTodos = useMemo(() => extractLatestTodosFromTranscript(transcript), [transcript])');
     expect(source).toContain('<TodoPanel todos={activeTodos} />');
@@ -17,7 +17,10 @@ describe('composer todo panel', () => {
   });
 
   it('keeps todowrite out of transcript tool output so the composer panel is the single surface', () => {
-    const source = readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8');
+    const source = [
+      readFileSync(join(root, 'webview-ui/src/components/Transcript.tsx'), 'utf8'),
+      readFileSync(join(root, 'webview-ui/src/components/transcript/TranscriptContent.tsx'), 'utf8')
+    ].join('\n');
 
     expect(source).toContain("if (part.toolName === 'todowrite') {");
     expect(source).toContain('return null');

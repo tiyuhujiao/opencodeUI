@@ -46,10 +46,15 @@ const MAX_AUTH_FILE_BYTES = 2 * 1024 * 1024;
 async function fetchProviderUpstreamModels(scope, draft, endpoint, options = {}) {
     const url = parseEndpoint(endpoint);
     const document = await (0, providerSettings_1.readProviderConfigDocument)(scope, options);
-    const existingProvider = findExistingProvider(document.config, draft.originalId ?? draft.id);
-    const existingOptions = asObject(existingProvider?.options) ?? {};
-    const headers = resolveRequestHeaders(draft, existingOptions, options);
-    const credential = await resolveCredential(draft, existingOptions, options);
+    const providerId = draft.originalId ?? draft.id;
+    const nativeProvider = asObject(asObject(document.config.providers)?.[providerId]);
+    const existingProvider = nativeProvider ?? asObject(asObject(document.config.provider)?.[providerId]);
+    const configVersion = nativeProvider ? "v2" : options.configVersion ?? "v1";
+    const existingOptions = asObject(nativeProvider?.settings ?? existingProvider?.options) ?? {};
+    const existingHeaders = asObject(nativeProvider?.headers ?? existingOptions.headers) ?? {};
+    assertStoredCredentialOrigin(url, draft, existingOptions, options);
+    const headers = resolveRequestHeaders(draft, existingHeaders, options);
+    const credential = await resolveCredential(draft, existingOptions, { ...options, configVersion });
     applyCredentialHeader(headers, credential, draft.npm);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -130,13 +135,20 @@ function parseEndpoint(value) {
     }
     return url;
 }
-function findExistingProvider(config, providerId) {
-    const providers = asObject(config.provider);
-    return providers ? asObject(providers[providerId]) : undefined;
+function assertStoredCredentialOrigin(url, draft, existingOptions, options) {
+    const reusesCredential = !draft.credential.value
+        && (draft.credential.mode === "store" || draft.credential.mode === "config" || draft.credential.mode === "env");
+    const reusesHeaders = draft.headers.some((header) => header.hasStoredValue && !header.value);
+    const baseURL = typeof existingOptions.baseURL === "string" ? existingOptions.baseURL : options.configuredBaseURL;
+    if ((!reusesCredential && !reusesHeaders) || !baseURL) {
+        return;
+    }
+    if (parseEndpoint(expandEnvironmentReferences(baseURL, options.env ?? process.env)).origin !== url.origin) {
+        throw new Error("Saved credentials can only be reused with the configured provider origin. Enter new credentials explicitly for a different endpoint.");
+    }
 }
-function resolveRequestHeaders(draft, existingOptions, options) {
+function resolveRequestHeaders(draft, existingHeaders, options) {
     const headers = new Headers({ Accept: "application/json" });
-    const existingHeaders = asObject(existingOptions.headers) ?? {};
     for (const header of draft.headers) {
         const name = header.name.trim();
         if (!name) {
@@ -163,6 +175,13 @@ async function resolveCredential(draft, existingOptions, options) {
         return expandEnvironmentReferences(configured, env) || undefined;
     }
     if (draft.credential.mode === "store") {
+        if (options.configVersion === "v2") {
+            const key = await options.resolveStoredApiKey?.(draft.originalId ?? draft.id);
+            if (!key) {
+                throw new Error("No active V2 API-key credential is available for this provider. Enter an API key explicitly; OAuth and external accounts are not reused as API keys.");
+            }
+            return key;
+        }
         return readStoredApiKey(draft.originalId ?? draft.id, options);
     }
     return undefined;
@@ -171,11 +190,12 @@ function applyCredentialHeader(headers, credential, npm) {
     if (!credential || headers.has("authorization") || headers.has("x-api-key") || headers.has("x-goog-api-key")) {
         return;
     }
-    if (npm === "@ai-sdk/anthropic") {
+    const runtimePackage = npm.replace(/^aisdk:/, "");
+    if (runtimePackage === "@ai-sdk/anthropic" || runtimePackage.startsWith("@opencode/ai/providers/anthropic")) {
         headers.set("x-api-key", credential);
         return;
     }
-    if (npm === "@ai-sdk/google") {
+    if (runtimePackage === "@ai-sdk/google" || runtimePackage === "@opencode/ai/providers/google") {
         headers.set("x-goog-api-key", credential);
         return;
     }

@@ -52,11 +52,11 @@ function readVariants(value: unknown): string[] {
   const names = Array.isArray(value)
     ? value.flatMap((entry) => {
         if (typeof entry === 'string') return [entry];
-        if (isRecord(entry) && typeof entry.id === 'string') return [entry.id];
+        if (isRecord(entry) && entry.disabled !== true && typeof entry.id === 'string') return [entry.id];
         return [];
       })
     : isRecord(value)
-      ? Object.keys(value)
+      ? Object.entries(value).flatMap(([id, entry]) => isRecord(entry) && entry.disabled === true ? [] : [id])
       : [];
 
   const seen = new Set<string>();
@@ -78,5 +78,5 @@ function toPositiveFiniteNumber(value: unknown): number | undefined {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
